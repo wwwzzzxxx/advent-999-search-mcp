@@ -153,7 +153,7 @@ ENGRAM_MCP_COMMAND=engram
 ENGRAM_MCP_ARGS_JSON='["mcp","--tools=agent"]'
 ```
 
-设置 `ADVENT_ENGRAM_ENABLED=1` 后，`web` 默认会为每个搜索主题附带两条 Engram 标题摘要，格式为 `#<id> <title>`；检索范围默认覆盖所有项目，不附带记忆正文或 preview。Agent 可在单次调用中传 `includeEngram: false` 跳过。未设置时功能关闭，不会启动 Engram 子进程。`ENGRAM_MCP_COMMAND` 默认是 `engram`，`ENGRAM_MCP_ARGS_JSON` 默认是 `["mcp","--tools=agent"]`。如需使用自定义启动器，可把命令和参数分别配置在 MCP `env` 中。连接或查询失败会以 `engramError` 标注，网页搜索结果仍照常返回。单主题响应返回 `engramMemories`，批量响应把摘要放在各主题结果对象内。
+设置 `ADVENT_ENGRAM_ENABLED=1` 后，`web` 默认会附带 Engram 标题摘要，格式为 `#<id> <title>`；整次调用合计最多两条，批量搜索多个主题也只有一组（放在响应根对象，各主题对象内不再重复）。检索范围默认覆盖所有项目，不附带记忆正文或 preview。Agent 可在单次调用中传 `includeEngram: false` 跳过。未设置时功能关闭，不会启动 Engram 子进程。`ENGRAM_MCP_COMMAND` 默认是 `engram`，`ENGRAM_MCP_ARGS_JSON` 默认是 `["mcp","--tools=agent"]`。如需使用自定义启动器，可把命令和参数分别配置在 MCP `env` 中。连接或查询失败会以 `engramError` 标注，网页搜索结果仍照常返回。
 
 例如，Windows 上可将现有 PowerShell 启动器配置为 `ENGRAM_MCP_COMMAND=powershell.exe`，并把 `ENGRAM_MCP_ARGS_JSON` 设为包含 `-NoProfile`、`-WindowStyle`、`Hidden`、`-ExecutionPolicy`、`Bypass`、`-File` 和启动器路径的 JSON 字符串数组。
 

@@ -245,7 +245,7 @@ fn list_tools(config: &Config) -> Vec<Value> {
     let search_tool = serde_json::json!({
         "name": "web",
         "description": format!(
-            "Search the web using these engines (AA = Artificial Analysis Search Index, data 2026-10-19, 0-100 higher is better; `unscored` = AA does not benchmark it): {}. Pick engines by task: default exa; Google keyword/news/exact entity lookup serper (fast) or apify (monthly free quota, slow); Chinese breaking news add sogou/weixin; Chinese dev troubleshooting add csdn; papers dblp/cnki/ieee; forums and community opinions duckduckgo; long pages firecrawl; multi-hop research parallel. `limit` is shared evenly across the requested engines: if limit is smaller than the engine count the tail engines get no slot (the response lists them in `warnings`), so pass limit >= 3x engines when you want broad coverage. Never point get_page at a search results page. Academic search tips: use dblp for CS papers, cnki for Chinese papers, ieee for IEEE Xplore; then pass any arXiv ID / URL or paper links from results to get_page to read the full text. WeChat article results (weixin.sogou.com/link?url=...) can also be passed directly to get_page. searchMode: auto uses the configured mode; request/playwright force one. For several topics pass `queries` (up to 10) in ONE call instead of several web calls: the server fans out (query x engine) concurrently under one per-engine throttle, which saves round-trips and, on clients that run tool calls one at a time, is simply faster. Each topic's results come back separately; a bad topic does not lose the others.",
+            "Search the web using these engines (AA = Artificial Analysis Search Index, data 2026-10-19, 0-100 higher is better; `unscored` = AA does not benchmark it): {}. Pick engines by task: default exa; Google keyword/news/exact entity lookup serper (fast) or apify (monthly free quota, slow); Chinese breaking news add sogou/weixin; Chinese dev troubleshooting add csdn; papers dblp/cnki/ieee; forums and community opinions duckduckgo; leaks/rumors/denials add x (+weixin for Chinese); long pages firecrawl; multi-hop research parallel. `limit` is shared evenly across the requested engines: if limit is smaller than the engine count the tail engines get no slot (the response lists them in `warnings`), so pass limit >= 3x engines when you want broad coverage. Never point get_page at a search results page. Academic search tips: use dblp for CS papers, cnki for Chinese papers, ieee for IEEE Xplore; then pass any arXiv ID / URL or paper links from results to get_page to read the full text. WeChat article results (weixin.sogou.com/link?url=...) can also be passed directly to get_page. searchMode: auto uses the configured mode; request/playwright force one. For several topics pass `queries` (up to 10) in ONE call instead of several web calls: the server fans out (query x engine) concurrently under one per-engine throttle, which saves round-trips and, on clients that run tool calls one at a time, is simply faster. Each topic's results come back separately; a bad topic does not lose the others.",
             engines_desc
         ),
         "inputSchema": {
@@ -828,30 +828,60 @@ async fn handle_web_search(
     attach_engram_memories(response, args, config).await
 }
 
+/// Memory titles a single `web` response may carry, counted over the whole
+/// call: a batched call reports one group however many topics it searched.
+const ENGRAM_MAX_MEMORIES: usize = 2;
+
 async fn attach_engram_memories(response: String, args: &Value, config: &Config) -> String {
     let mut parsed: Value = match serde_json::from_str(&response) {
         Ok(value) => value,
         Err(_) => return response,
     };
 
+    // A batched response holds one object per topic. Collect across topics and
+    // report one group on the response root, so several topics never multiply
+    // the memories the caller has to read.
     if parsed.get("count").is_some() {
-        if let Some(results) = parsed.get_mut("results").and_then(Value::as_array_mut) {
-            let mut unavailable: Option<String> = None;
-            for item in results {
-                let Some(query) = item.get("query").and_then(Value::as_str) else { continue };
-                if query.starts_with("(item ") || item.get("error").is_some() { continue; }
-                if let Some(error) = &unavailable {
-                    item["engramError"] = Value::String(error.clone());
-                    continue;
+        let queries: Vec<String> = parsed
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|results| {
+                let mut queries: Vec<String> = Vec::new();
+                for item in results {
+                    if item.get("error").is_some() { continue; }
+                    let Some(query) = item.get("query").and_then(Value::as_str) else { continue };
+                    if query.starts_with("(item ") { continue; }
+                    if queries.iter().any(|seen| seen == query) { continue; }
+                    queries.push(query.to_string());
                 }
-                match config.engram.search(query).await {
-                    Ok(memories) => item["engramMemories"] = Value::Array(memories),
-                    Err(error) => {
-                        item["engramError"] = Value::String(error.clone());
-                        unavailable = Some(error);
+                queries
+            })
+            .unwrap_or_default();
+
+        let mut memories: Vec<Value> = Vec::new();
+        let mut error: Option<String> = None;
+        for query in &queries {
+            if memories.len() >= ENGRAM_MAX_MEMORIES { break; }
+            match config.engram.search(query).await {
+                Ok(found) => {
+                    for memory in found {
+                        let Some(text) = memory.as_str() else { continue };
+                        if memories.iter().any(|kept| kept.as_str() == Some(text)) { continue; }
+                        memories.push(memory);
+                        if memories.len() >= ENGRAM_MAX_MEMORIES { break; }
                     }
                 }
+                Err(failure) => {
+                    error = Some(failure);
+                    break;
+                }
             }
+        }
+        if let Some(failure) = error {
+            parsed["engramError"] = Value::String(failure);
+        }
+        if !memories.is_empty() {
+            parsed["engramMemories"] = Value::Array(memories);
         }
         return serde_json::to_string_pretty(&parsed).unwrap_or(response);
     }
