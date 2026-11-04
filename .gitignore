@@ -21,6 +21,8 @@ Thumbs.db
 # Cargo.lock is kept for reproducible builds
 
 # Temp scripts
+# Local build helpers: host names and workflows that must not leak
+scripts/local/
 gen_*.py
 write_*.py
 

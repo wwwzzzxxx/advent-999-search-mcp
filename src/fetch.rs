@@ -536,32 +536,108 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
         return Ok(result);
     }
 
-    if prefer_reader {
+    let outcome = if prefer_reader {
         // JS-heavy site → try the reader first, fallback to direct
         match fetch_via_reader(url, config).await {
-            Ok(r) => return Ok(r),
+            Ok(r) => Ok(r),
             Err(_) => fetch_direct(url, config).await,
         }
     } else {
         // Normal site → try direct first, fallback to the reader
         match fetch_direct(url, config).await {
-            Ok(r) => return Ok(r),
-            Err(FetchError::PdfDetected(_)) => {
-                // PDF detected — Firecrawl converts PDFs to markdown.
-                match fetch_via_reader(url, config).await {
-                    Ok(r) => Ok(r),
-                    Err(reader_err) => Err(reader_err),
-                }
-            }
-            Err(FetchError::LowQuality(_, _)) | Err(_) => {
-                // Low quality or other error → try the reader as fallback
-                match fetch_via_reader(url, config).await {
-                    Ok(r) => Ok(r),
-                    Err(reader_err) => Err(reader_err),
-                }
+            Ok(r) => Ok(r),
+            // PDF detected / low quality / any other error → the reader.
+            Err(_) => fetch_via_reader(url, config).await,
+        }
+    };
+
+    if let Err(err) = &outcome {
+        // "The host does not answer from here" is a network fact, not a page
+        // that cannot be read: an archived copy is still the document the user
+        // asked for. Deliberately *not* done for 404/410 (the page is gone, a
+        // stale copy would be misleading).
+        if should_try_archive(url, err) {
+            if let Some(mut archived) = fetch_archive_copy(url, config).await {
+                archived.content.insert_str(
+                    0,
+                    "> Archived copy from the Wayback Machine — the original host did not answer.\n\n",
+                );
+                return Ok(archived);
             }
         }
     }
+
+    outcome
+}
+
+/// Decide whether an archived copy is worth trying.
+///
+/// Everything except "the page is definitively gone" qualifies: at this point
+/// the origin and the reader have both failed, so an archive can only improve
+/// the answer — and the result says it is an archive.
+fn should_try_archive(url: &str, err: &FetchError) -> bool {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if host.is_empty() || host.contains("web.archive.org") {
+        return false;
+    }
+    !matches!(
+        err,
+        FetchError::HttpStatus(404 | 410 | 451, _)
+            | FetchError::InvalidUrl(_)
+            | FetchError::Config(_)
+            | FetchError::PdfDetected(_)
+    )
+}
+
+/// Fetch the newest Wayback Machine snapshot of `url`.
+///
+/// Returns `None` when the archive has nothing usable: a capture that only
+/// records "Got an HTTP 302 response at crawl time" is Internet Archive chrome,
+/// not the document. When such a capture names its redirect target, the archived
+/// copy of *that* URL is tried once, which is how doi.org resolves.
+async fn fetch_archive_copy(url: &str, config: &Config) -> Option<FetchResult> {
+    let mut target = url.to_string();
+    for _hop in 0..2 {
+        let archived_url = format!("https://web.archive.org/web/2026/{}", target);
+        let result = match fetch_direct(&archived_url, config).await {
+            Ok(r) => r,
+            Err(_) => fetch_via_reader(&archived_url, config).await.ok()?,
+        };
+        if is_useless_capture(&result.content) {
+            match wayback_redirect_target(&result.content) {
+                Some(next) if next != target => {
+                    target = next;
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        let mut result = result;
+        result.url = url.to_string();
+        result.via = "wayback".to_string();
+        return Some(result);
+    }
+    None
+}
+
+/// Captures that carry no document: the archive recorded a redirect or an error.
+fn is_useless_capture(content: &str) -> bool {
+    (content.contains("Got an HTTP 30") && content.contains("response at crawl time"))
+        || content.contains("This page is not available in the Wayback Machine")
+        || content.contains("The Wayback Machine has not archived that URL")
+}
+
+/// The URL a redirect-only capture points at, when it names one.
+fn wayback_redirect_target(content: &str) -> Option<String> {
+    let marker = content.find("Redirecting to")?;
+    content[marker..]
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("http"))
+        .map(|line| line.split_whitespace().next().unwrap_or(line).to_string())
 }
 
 /// Extract (owner, repo, issue/PR number) from a GitHub issue/PR URL.
@@ -2027,9 +2103,20 @@ fn is_challenge_page(html: &str) -> bool {
         "checking your browser before accessing",
         "attention required! | cloudflare",
         "challenges.cloudflare.com/turnstile",
+        "checking if the site connection is secure",
+        "verify you are human",
         "请稍候…",
         "正在进行安全验证",
         "本网站使用安全服务防护",
+        // Anubis (used by doi.org publishers, dblp, startpage): a proof-of-work
+        // gate that is served with HTTP 200 and no Cloudflare markup.
+        "正在确认你是不是机器人",
+        "within.website/x/cmd/anubis",
+        "anubis 无法载入所需的 javascript",
+        // Sogou's own image captcha (weixin.sogou.com, pinyin.sogou.com).
+        "此验证码用于确认这些请求是您的正常行为",
+        "请依次点击",
+        "访问过于频繁",
     ];
     MARKERS.iter().any(|m| head.contains(m))
 }
@@ -2448,34 +2535,9 @@ fn finish_response(
     let title = extract_title(&html);
     let content = extract_readable_content(&html, domain);
 
-    // Short pages are legitimate (example.com is ~150 characters), so only
-    // reject a document that has no real text at all. The old hard 200-char
-    // floor pushed short pages into the reader fallback, which then failed.
-    let text = content.trim();
-    if text.len() < MIN_CONTENT_LEN {
-        let words = text.split_whitespace().count();
-        // The general extractor falls back to the meta description when it
-        // finds no body text — a JS shell nearly always comes back that way.
-        // That is not a document, so it still goes to the reader fallback.
-        let (meta, visible) = page_text_stats(&html);
-        let is_meta_only = meta.as_deref().map(|m| m.trim() == text).unwrap_or(false);
-        // Extraction that kept only a sliver of a large page means the
-        // container was not found (SPA/partial render), not a short document.
-        let covered = visible == 0 || text.len() * 100 / visible.max(1) >= 25;
-        if text.len() < 40 || words < 6 || title.trim().is_empty() || is_meta_only || !covered {
-            return Err(FetchError::EmptyContent);
-        }
-    }
-
-    // Quality check: if content looks like an SPA shell (nav, sidebar, no body text),
-    // return LowQuality so the caller can fall back to the reader.
-    let quality = content_quality_score(&content);
-    if quality < 0.15 {
-        return Err(FetchError::LowQuality(
-            format!("Quality score {:.3} below threshold", quality),
-            content,
-        ));
-    }
+    // Keep short pages (example.com is ~150 characters): reject only text that
+    // is empty, is the site blurb, or covers a sliver of a large page.
+    judge_extraction(&html, &title, &content)?;
 
     // Clean nav/sidebar junk from extracted content
     let content = post_process_content(&content, domain);
@@ -2489,6 +2551,85 @@ fn finish_response(
         status_code,
         via: via.to_string(),
     })
+}
+
+/// Decide whether an extraction is a document or junk.
+///
+/// Split out of `finish_response` so the decision can be tested without HTTP.
+/// (Behaviour is being tightened — see the unit tests in `mod tests`.)
+fn judge_extraction(html: &str, title: &str, content: &str) -> Result<(), FetchError> {
+    let text = content.trim();
+    if text.is_empty() {
+        return Err(FetchError::EmptyContent);
+    }
+
+    let chars = text.chars().count();
+    let (meta, visible) = page_text_stats(html);
+
+    // A meta description is a summary of the page, never the page itself.
+    // Checked before anything length-based: 88 CJK characters are 264 bytes,
+    // and the old byte comparison let them skip every check below.
+    if meta.as_deref().map(|m| m.trim() == text).unwrap_or(false) {
+        return Err(FetchError::EmptyContent);
+    }
+
+    if chars < 40 {
+        return Err(FetchError::EmptyContent);
+    }
+
+    // A 190 KB app shell that yields 155 characters of menu is not a document:
+    // the page is client-rendered and the reader can do better. This is what
+    // keeps a fixed extractor from accepting a Next.js skeleton as content.
+    if html.len() > 60_000 && chars < 800 {
+        return Err(FetchError::LowQuality(
+            format!(
+                "{} characters from a {} KB page — probably a client-rendered shell",
+                chars,
+                html.len() / 1000
+            ),
+            text.to_string(),
+        ));
+    }
+
+    // Extraction that kept only a sliver of a large page means the container
+    // was not found (SPA / partial render / nav-only), not a short document.
+    // This used to run only for "short" content, so a 714-byte language menu
+    // from a 7k-character page passed as a document.
+    if visible >= 1000 && chars * 100 / visible < 15 {
+        return Err(FetchError::LowQuality(
+            format!(
+                "extracted {} of {} visible characters ({:.0}%)",
+                chars,
+                visible,
+                chars as f64 * 100.0 / visible as f64
+            ),
+            text.to_string(),
+        ));
+    }
+
+    if chars < MIN_CONTENT_LEN {
+        let words = text.split_whitespace().count();
+        // Chinese has no spaces, so "a handful of words" is normal prose there;
+        // require both a small word count and a small character count.
+        if words < 6 && chars < 100 {
+            return Err(FetchError::EmptyContent);
+        }
+        if title.trim().is_empty() {
+            return Err(FetchError::EmptyContent);
+        }
+    }
+
+    // Quality check: if content looks like an SPA shell (nav, sidebar, no body text),
+    // return LowQuality so the caller can fall back to the reader.
+    let quality = content_quality_score(text);
+    if quality < 0.15 {
+        return Err(FetchError::LowQuality(
+            format!("Quality score {:.3} below threshold", quality),
+            text.to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 // ─── WeChat Official Account (mp.weixin.qq.com) Fetcher ───
@@ -3291,8 +3432,43 @@ fn page_text_stats(html: &str) -> (Option<String>, usize) {
             }
         }
     }
-    let visible = doc.root_element().text().map(|t| t.chars().count()).sum();
+    let visible = visible_text_chars(&doc.root_element());
     (meta, visible)
+}
+
+/// Characters of text a reader would actually see.
+///
+/// Script, style, noscript and friends are excluded: their text is not content,
+/// and counting it made inline CSS/JS pages look 50% extracted when they were
+/// complete.
+fn visible_text_chars(node: &ElementRef) -> usize {
+    fn walk(n: &ego_tree::NodeRef<'_, Node>, acc: &mut usize) {
+        match n.value() {
+            Node::Text(t) => {
+                *acc += t.text.trim().chars().count();
+            }
+            Node::Element(e) => {
+                let tag = e.name.local.to_lowercase();
+                if tag_in_list(&tag, SKIP_TAGS) {
+                    return;
+                }
+                for child in n.children() {
+                    walk(&child, acc);
+                }
+            }
+            _ => {
+                for child in n.children() {
+                    walk(&child, acc);
+                }
+            }
+        }
+    }
+
+    let mut acc = 0;
+    for child in node.children() {
+        walk(&child, &mut acc);
+    }
+    acc
 }
 
 fn extract_readable_content(html: &str, domain: &str) -> String {
@@ -3305,8 +3481,127 @@ fn extract_readable_content(html: &str, domain: &str) -> String {
         d if d.contains("juejin") => extract_juejin_content(&doc),
         d if d.contains("bilibili") => extract_bilibili_content(&doc),
         d if d.contains("baijiahao") => extract_baijiahao_content(&doc),
+        // Steam Support renders the FAQ body client-side from a data-faqstore
+        // JSON payload in BBCode; the DOM itself holds only the language menu.
+        d if d.contains("help.steampowered.com") => {
+            extract_steam_faq(&doc).unwrap_or_else(|| extract_general_content(&doc))
+        }
         _ => extract_general_content(&doc),
     }
+}
+
+/// Steam Support FAQ (`help.steampowered.com/faqs/view/...`).
+///
+/// The page ships the whole answer as BBCode inside `data-faqstore`, rendered by
+/// JS. Reading that payload is both cheaper and more accurate than rendering.
+fn extract_steam_faq(doc: &Html) -> Option<String> {
+    let sel = Selector::parse("[data-faqstore]").ok()?;
+    let el = doc.select(&sel).next()?;
+    let raw = el.value().attr("data-faqstore")?;
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+
+    let faqs = val.get("faqs")?.as_object()?;
+    let mut parts: Vec<String> = Vec::new();
+    for faq in faqs.values() {
+        if let Some(content) = faq.get("content").and_then(|v| v.as_str()) {
+            let md = bbcode_to_markdown(content);
+            if md.trim().chars().count() > 100 {
+                parts.push(md);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("\n\n"))
+}
+
+/// Case-insensitive substring search (no regex dependency in this crate).
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let hay_l = hay.to_ascii_lowercase();
+    hay_l.find(&needle.to_ascii_lowercase())
+}
+
+/// Convert the small BBCode dialect Steam Support uses into markdown.
+///
+/// Unknown tags are dropped rather than leaked: the caller should never see
+/// `[section id=x]` in a returned document.
+fn bbcode_to_markdown(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let Some(close) = rest.find(']') else {
+            out.push_str(rest);
+            rest = "";
+            break;
+        };
+        let tag = &rest[1..close];
+        let after = &rest[close + 1..];
+        let lower = tag.to_ascii_lowercase();
+
+        // [url=...]text[/url] → [text](url)
+        if lower.strip_prefix("url=").is_some() {
+            let url = &tag[4..];
+            if let Some(end) = find_ci(after, "[/url]") {
+                let text = after[..end].trim();
+                out.push('[');
+                out.push_str(if text.is_empty() { url } else { text });
+                out.push_str("](");
+                out.push_str(url);
+                out.push(')');
+                rest = &after[end + 6..];
+                continue;
+            }
+            // Any other BBCode inside the label is noise.
+            let text = after[..find_ci(after, "[/url]").unwrap_or(after.len())].trim().replace(['\n', '\r'], " ");
+            out.push_str(&text);
+            rest = after;
+            continue;
+        }
+
+        match lower.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level: usize = lower[1..].parse().unwrap_or(2).min(6);
+                out.push_str("\n\n");
+                out.push_str(&"#".repeat(level));
+                out.push(' ');
+            }
+            "list" | "olist" | "ulist" => out.push('\n'),
+            "*" => out.push_str("\n- "),
+            // Closing tags: only headings need vertical space.
+            t if t.starts_with('/') => {
+                let name = &t[1..];
+                if matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "list" | "olist" | "ulist") {
+                    out.push('\n');
+                }
+            }
+            t if t.starts_with("img") => {}
+            _ => {}
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+
+    // Collapse the blank lines the tags above introduce.
+    let mut cleaned = String::with_capacity(out.len());
+    let mut blank = 0;
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+            cleaned.push('\n');
+        } else {
+            blank = 0;
+            cleaned.push_str(line.trim_end());
+            cleaned.push('\n');
+        }
+    }
+    cleaned.trim().to_string()
 }
 
 /// Extract Zhihu article content
@@ -3513,26 +3808,6 @@ fn extract_general_content(doc: &Html) -> String {
         }
     }
 
-    // Try meta description as fallback
-    if let Ok(sel) = Selector::parse("meta[name='description']") {
-        if let Some(el) = doc.select(&sel).next() {
-            if let Some(content) = el.value().attr("content") {
-                if content.len() > 20 {
-                    return content.to_string();
-                }
-            }
-        }
-    }
-    if let Ok(sel) = Selector::parse("meta[property='og:description']") {
-        if let Some(el) = doc.select(&sel).next() {
-            if let Some(content) = el.value().attr("content") {
-                if content.len() > 20 {
-                    return content.to_string();
-                }
-            }
-        }
-    }
-
     // Try to find JSON-LD with article body
     if let Ok(sel) = Selector::parse("script[type='application/ld+json']") {
         for el in doc.select(&sel) {
@@ -3590,6 +3865,32 @@ fn extract_general_content(doc: &Html) -> String {
         let text = element_to_markdown(&doc.select(&body_sel).next().unwrap());
         if !text.trim().is_empty() {
             return text;
+        }
+    }
+
+    // Absolute last resort: the site blurb.
+    //
+    // This used to run *before* the paragraph / heading / body fallbacks, which
+    // meant every page whose body sits outside the content selectors above came
+    // back as its own meta description while the real document was thrown away
+    // (pinyin.sogou.com: 25k chars of changelog replaced by an 88-char blurb).
+    // A meta description is a summary of the page, never the page.
+    if let Ok(sel) = Selector::parse("meta[name='description']") {
+        if let Some(el) = doc.select(&sel).next() {
+            if let Some(content) = el.value().attr("content") {
+                if content.len() > 20 {
+                    return content.to_string();
+                }
+            }
+        }
+    }
+    if let Ok(sel) = Selector::parse("meta[property='og:description']") {
+        if let Some(el) = doc.select(&sel).next() {
+            if let Some(content) = el.value().attr("content") {
+                if content.len() > 20 {
+                    return content.to_string();
+                }
+            }
         }
     }
 
@@ -4330,5 +4631,206 @@ mod tests {
             apply_link_policy("[a](https://e.com)".into(), "text/html", false),
             "a"
         );
+    }
+
+    // ─── Extraction regression suite ───────────────────────────────────────
+    //
+    // Fixtures under tests/fixtures/pages are real responses captured on
+    // 2026-11-04. They pin down "pages a reader would call readable must come
+    // back readable": the Steam FAQ is server-rendered with the text in a
+    // data-* payload, the Sogou pages are GB2312 with the body outside the
+    // generic content containers and a site-wide meta description.
+
+    const SOGOU_CHANGELOG: &[u8] =
+        include_bytes!("../tests/fixtures/pages/sogou-changelog.gb2312.html");
+    const SOGOU_DOWNLOAD: &[u8] =
+        include_bytes!("../tests/fixtures/pages/sogou-download.gb2312.html");
+    const STEAM_FAQ: &[u8] = include_bytes!("../tests/fixtures/pages/steam-faq.html");
+
+    fn gb_page(bytes: &[u8]) -> String {
+        decode_html(bytes, "text/html; charset=GB2312")
+    }
+
+    fn extract(html: &str, domain: &str) -> String {
+        extract_readable_content(html, domain)
+    }
+
+    /// A meta description must never be returned as the page's text while the
+    /// page has a body.
+    #[test]
+    fn meta_description_must_not_shadow_body_text() {
+        let html = r#"<html><head><title>Doc</title>
+            <meta name="description" content="Short site blurb that is not the document.">
+            </head><body><div id="wrap"><h2>Install steps</h2><ol>
+            <li>Download the archive from the release page and unpack it.</li>
+            <li>Run the installer and point it at the game directory.</li>
+            </ol></div></body></html>"#;
+        let content = extract(html, "example.com");
+        assert!(
+            content.contains("Unpack it") || content.contains("Download the archive"),
+            "body text was shadowed by the meta description: {content:?}"
+        );
+        assert!(!content.contains("Short site blurb"));
+    }
+
+    #[test]
+    fn sogou_changelog_is_fully_extracted() {
+        let html = gb_page(SOGOU_CHANGELOG);
+        let content = extract(&html, "pinyin.sogou.com");
+        assert!(
+            content.contains("16.9正式版发布"),
+            "changelog body missing, got {} chars: {:?}",
+            content.chars().count(),
+            content.chars().take(120).collect::<String>()
+        );
+        assert!(
+            content.chars().count() > 15_000,
+            "only {} chars extracted from a 25k-char changelog",
+            content.chars().count()
+        );
+    }
+
+    #[test]
+    fn sogou_download_page_keeps_the_version_string() {
+        let html = gb_page(SOGOU_DOWNLOAD);
+        let content = extract(&html, "pinyin.sogou.com");
+        assert!(
+            content.contains("16.10.0.5858"),
+            "version string missing, got {:?}",
+            content.chars().take(160).collect::<String>()
+        );
+    }
+
+    #[test]
+    fn steam_faq_keeps_the_answer_body() {
+        let html = String::from_utf8_lossy(STEAM_FAQ).to_string();
+        let content = extract(&html, "help.steampowered.com");
+        assert!(
+            content.contains("-allow_third_party_software"),
+            "FAQ answer missing, got {:?}",
+            content.chars().take(160).collect::<String>()
+        );
+        assert!(content.contains("What is Trusted mode?"));
+    }
+
+    /// 88 CJK characters are 264 bytes: the old byte-based guard skipped every
+    /// quality check for them and returned the meta description as content.
+    #[test]
+    fn quality_gate_rejects_meta_only_content_however_many_bytes() {
+        let meta = "搜狗拼音输入法官网下载，荣获多个国内软件大奖的搜狗拼音输入法是一款打字更准、词库更大、速度更快、外观漂亮、用了让您爱不释手的输入法，是您装机输入的好选择。享受输入，从搜狗开始！";
+        let html = format!(
+            r#"<html><head><meta name="description" content="{meta}"></head>
+            <body><div><h2>升级日志</h2><ol><li>2026.10.30 16.10正式版发布</li>
+            <li>2026.9.30 16.9正式版发布</li></ol></div></body></html>"#
+        );
+        assert!(matches!(
+            judge_extraction(&html, "升级日志 - 搜狗输入法", meta),
+            Err(FetchError::EmptyContent) | Err(FetchError::LowQuality(_, _))
+        ));
+    }
+
+    /// Nav-only extractions from a big page must be rejected, so the caller
+    /// falls back to the reader instead of believing a language menu is a page.
+    #[test]
+    fn quality_gate_rejects_nav_only_extraction() {
+        let body: String = (0..40)
+            .map(|i| format!("<p>Paragraph {i} of the real document body, long enough to count as visible text.</p>"))
+            .collect();
+        let html = format!("<html><head><title>Real page</title></head><body>{body}</body></html>");
+        let nav = "简体中文\n繁體中文\n日本語\n한국어\nEnglish";
+        assert!(matches!(
+            judge_extraction(&html, "Real page", nav),
+            Err(FetchError::LowQuality(_, _)) | Err(FetchError::EmptyContent)
+        ));
+    }
+
+    #[test]
+    fn quality_gate_accepts_short_real_pages() {
+        let html = "<html><head><title>Example Domain</title></head><body><div><h1>Example Domain</h1><p>This domain is for use in illustrative examples in documents. You may use this domain in literature without prior coordination or asking for permission.</p></div></body></html>";
+        let content = extract(html, "example.com");
+        assert!(content.contains("illustrative examples"), "got {content:?}");
+        assert!(judge_extraction(html, "Example Domain", &content).is_ok());
+    }
+
+    #[test]
+    fn quality_gate_accepts_an_ordinary_article() {
+        let body: String = (0..12)
+            .map(|i| format!("<p>Sentence number {i} in a long, ordinary article that a reader expects to receive.</p>"))
+            .collect();
+        let html = format!("<html><head><title>Article</title></head><body><article>{body}</article></body></html>");
+        let content = extract(&html, "example.com");
+        assert!(judge_extraction(&html, "Article", &content).is_ok());
+    }
+
+    /// A 190 KB app shell that yields a few menu lines is not a document.
+    #[test]
+    fn quality_gate_rejects_a_shell_that_is_mostly_markup() {
+        let filler: String = "<script>void 0;</script>".repeat(4000); // ~88 KB
+        let html = format!(
+            "<html><head><title>App</title></head><body>{filler}<div id=\"__next\"><a href=\"/a\">首页</a><a href=\"/b\">排行榜</a></div></body></html>"
+        );
+        let nav = "首页\n排行榜\n今日游戏\n云游戏\nPC 游戏\n社区\n创作者中心\n发现\n直播\n活动中心\n下载客户端\n我的收藏\n历史记录";
+        assert!(nav.chars().count() > 40 && nav.chars().count() < 800);
+        assert!(html.len() > 60_000);
+        assert!(matches!(
+            judge_extraction(&html, "App", nav),
+            Err(FetchError::LowQuality(_, _))
+        ));
+    }
+
+    #[test]
+    fn anubis_gate_is_recognised_as_a_challenge() {
+        assert!(is_challenge_page(
+            "<html><body><h1>正在确认你是不是机器人！</h1>\
+             <img src=\"/.within.website/x/cmd/anubis/static/img/pensive.webp\"></body></html>"
+        ));
+        assert!(!is_challenge_page(
+            "<html><body><article>Anubis is an Egyptian deity.</article></body></html>"
+        ));
+    }
+
+    #[test]
+    fn sogou_captcha_is_recognised_as_a_challenge() {
+        assert!(is_challenge_page(
+            "<html><body>此验证码用于确认这些请求是您的正常行为而不是自动程序发出的，需要您协助验证。\
+             请依次点击【等,椭,芥,遁】</body></html>"
+        ));
+    }
+
+    /// A gone page must not be replaced by a stale archive copy, and the archive
+    /// itself must never be fetched through the archive path.
+    #[test]
+    fn archive_fallback_only_for_unreachable_pages() {
+        assert!(!should_try_archive(
+            "https://example.com/gone",
+            &FetchError::HttpStatus(404, "Not Found".into())
+        ));
+        assert!(!should_try_archive(
+            "https://web.archive.org/web/2026/https://example.com/",
+            &FetchError::Timeout
+        ));
+        assert!(should_try_archive(
+            "https://help.plantgenie.org/tool_id/genelist/",
+            &FetchError::Network("TLS handshake failed".into())
+        ));
+        assert!(should_try_archive("https://example.com/a", &FetchError::Timeout));
+    }
+
+    /// A capture that only says "this redirected" is not a document — follow the
+    /// named target instead of returning Internet Archive chrome as the page.
+    #[test]
+    fn redirect_only_captures_are_not_documents() {
+        let capture = "Loading...\n\nhttps://doi.org/10.1016/j.inffus.2023.102201 \\|\n\
+            05:53:29 March 11, 2026\n\nGot an HTTP 302 response at crawl time\n\n\
+            Redirecting to...\n\nhttps://linkinghub.elsevier.com/retrieve/pii/S1566253523005171\n\nImpatient?";
+        assert!(is_useless_capture(capture));
+        assert_eq!(
+            wayback_redirect_target(capture).as_deref(),
+            Some("https://linkinghub.elsevier.com/retrieve/pii/S1566253523005171")
+        );
+
+        let real_page = "# GeneList\n\nOverview: the GeneList tool allows the user to search genes.";
+        assert!(!is_useless_capture(real_page));
+        assert!(wayback_redirect_target(real_page).is_none());
     }
 }

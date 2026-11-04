@@ -1,0 +1,243 @@
+{
+  "version": 1,
+  "captured": "2026-11-04",
+  "about": "Real pages for get_page regression. Every URL and every 'must' string was verified on the capture date. Keep the list small and diverse rather than long: one case per failure mode.",
+  "polite": {
+    "minHostGapSeconds": 2.0,
+    "note": "The runner is strictly sequential and round-robins across hosts; do not raise per-host frequency. weixin.sogou.com is intentionally absent: hitting it triggers an IP-level captcha."
+  },
+  "cases": [
+    {
+      "id": "short-page",
+      "kind": "content",
+      "url": "https://example.com",
+      "must": ["This domain is for use"],
+      "minChars": 100,
+      "note": "A genuinely short page must not be rejected by the length gate."
+    },
+    {
+      "id": "docs-english",
+      "kind": "content",
+      "url": "https://docs.python.org/3/library/json.html",
+      "must": ["json.loads"],
+      "minChars": 5000,
+      "note": "Ordinary docs page."
+    },
+    {
+      "id": "github-repo",
+      "kind": "content",
+      "url": "https://github.com/torvalds/linux",
+      "must": ["Linux"],
+      "minChars": 1000,
+      "note": "Huge nav-heavy page."
+    },
+    {
+      "id": "github-issue-comments",
+      "kind": "content",
+      "url": "https://github.com/openai/codex/issues/57722",
+      "must": ["Codex"],
+      "minChars": 3000,
+      "note": "Page HTML plus comments appended from the REST API."
+    },
+    {
+      "id": "arxiv-abstract",
+      "kind": "content",
+      "url": "https://arxiv.org/abs/1706.03762",
+      "must": ["Attention"],
+      "minChars": 3000,
+      "note": "arXiv HTML conversion."
+    },
+    {
+      "id": "wikipedia-mediawiki-api",
+      "kind": "content",
+      "url": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+      "must": ["Rust"],
+      "minChars": 5000,
+      "note": "MediaWiki API path."
+    },
+    {
+      "id": "wikipedia-cjk",
+      "kind": "content",
+      "url": "https://zh.minecraft.wiki/w/%E7%94%9F%E7%89%A9%E7%94%9F%E6%88%90",
+      "must": ["生物生成"],
+      "minChars": 5000,
+      "note": "Non-ASCII title through the MediaWiki API."
+    },
+    {
+      "id": "forum-thread",
+      "kind": "content",
+      "url": "https://news.ycombinator.com/item?id=50251661",
+      "must": [],
+      "minChars": 5000,
+      "note": "Forum thread."
+    },
+    {
+      "id": "cjk-no-charset-header",
+      "kind": "content",
+      "url": "https://www.ruanyifeng.com/blog/",
+      "must": ["科技爱好者周刊"],
+      "minChars": 300,
+      "note": "UTF-8 page whose response header carries no charset."
+    },
+    {
+      "id": "sogou-changelog-meta-shadow",
+      "kind": "content",
+      "url": "https://pinyin.sogou.com/changelog.php",
+      "must": ["16.9正式版"],
+      "minChars": 15000,
+      "note": "GB2312 + body outside content selectors + site-wide meta description. Was 88 chars before v0.14.1."
+    },
+    {
+      "id": "sogou-download-image-heavy",
+      "kind": "content",
+      "url": "https://pinyin.sogou.com/windows/",
+      "must": ["16.10.0.5858"],
+      "minChars": 100,
+      "note": "Image-heavy landing page; only the version string is real text."
+    },
+    {
+      "id": "steam-faq-data-payload",
+      "kind": "content",
+      "url": "https://help.steampowered.com/en/faqs/view/09A0-4879-4353-EF95",
+      "must": ["-allow_third_party_software", "What is Trusted mode?"],
+      "minChars": 3000,
+      "note": "FAQ body lives in data-faqstore BBCode, rendered by JS."
+    },
+    {
+      "id": "steam-faq-cjk",
+      "kind": "content",
+      "url": "https://help.steampowered.com/zh-cn/faqs/view/09A0-4879-4353-EF95",
+      "must": ["信任模式"],
+      "minChars": 800,
+      "note": "Same payload in Chinese."
+    },
+    {
+      "id": "acm-meta-shadow",
+      "kind": "content",
+      "url": "https://dl.acm.org/doi/10.1145/3805712.3809718",
+      "must": [],
+      "minChars": 5000,
+      "note": "Only its meta description (358 chars) before v0.14.1."
+    },
+    {
+      "id": "openrouter-rankings-meta-shadow",
+      "kind": "content",
+      "url": "https://openrouter.ai/rankings",
+      "must": ["rank"],
+      "minChars": 3000,
+      "note": "Only its meta description (184 chars) before v0.14.1."
+    },
+    {
+      "id": "taptap-spa-shell",
+      "kind": "content",
+      "url": "https://www.taptap.cn/moment/294773129161474980",
+      "must": ["Sauce"],
+      "minChars": 1000,
+      "note": "190 KB client-rendered shell: 155 chars of menu before the shell rule."
+    },
+    {
+      "id": "openrouter-compare-spa-shell",
+      "kind": "content",
+      "url": "https://openrouter.ai/compare/openai/gpt-6-luna/openai/gpt-6-luna-pro",
+      "must": ["GPT-6 Luna"],
+      "minChars": 2000,
+      "note": "Same shell problem through the reader fallback."
+    },
+    {
+      "id": "bilibili-subtitle",
+      "kind": "content",
+      "url": "https://www.bilibili.com/video/BV1KZ8X6uEPL/",
+      "must": ["-->"],
+      "minChars": 5000,
+      "note": "Video page returns the subtitle track as SRT."
+    },
+    {
+      "id": "youtube-subtitle",
+      "kind": "content",
+      "url": "https://www.youtube.com/watch?v=s_tviLLO6DU",
+      "must": ["-->"],
+      "minChars": 5000,
+      "note": "Caption track as SRT."
+    },
+    {
+      "id": "discourse-api",
+      "kind": "content",
+      "url": "https://linux.do/latest",
+      "must": ["linux"],
+      "minChars": 3000,
+      "note": "Discourse JSON API path."
+    },
+    {
+      "id": "blog-english",
+      "kind": "content",
+      "url": "https://blog.vllm.ai/2026/01/08/kv-offloading-connector.html",
+      "must": ["KV"],
+      "minChars": 5000,
+      "note": "Ordinary blog post."
+    },
+    {
+      "id": "docs-openchamber",
+      "kind": "content",
+      "url": "https://docs.openchamber.dev/session-goals/",
+      "must": ["goal"],
+      "minChars": 1500,
+      "note": "Docs site."
+    },
+    {
+      "id": "gitee-releases",
+      "kind": "content",
+      "url": "https://gitee.com/rubidium-lighting/C2ME-wgpu-rs/releases",
+      "must": [],
+      "minChars": 5000,
+      "note": "Gitee release page."
+    },
+    {
+      "id": "zhihu-with-cookies",
+      "kind": "content",
+      "url": "https://www.zhihu.com/question/2088274365376881812",
+      "must": [],
+      "minChars": 300,
+      "note": "Needs the stored d_c0 cookie; skipped content-wise if the login lapses."
+    },
+    {
+      "id": "doi-redirect",
+      "kind": "content",
+      "url": "https://doi.org/10.1016/j.inffus.2023.102201",
+      "must": ["Information Fusion"],
+      "minChars": 3000,
+      "note": "DOI redirects to the publisher; catches bot walls on the way."
+    },
+    {
+      "id": "cjk-news",
+      "kind": "content",
+      "url": "https://www.deepseek.com/news/",
+      "must": ["DeepSeek"],
+      "minChars": 500,
+      "note": "Chinese JS-lite news index."
+    },
+    {
+      "id": "cjk-wiki",
+      "kind": "content",
+      "url": "https://www.mcmod.cn/class/11584.html",
+      "must": ["MC百科"],
+      "minChars": 2000,
+      "note": "Chinese wiki with heavy nav."
+    },
+    {
+      "id": "archive-only-host",
+      "kind": "archived",
+      "url": "https://help.plantgenie.org/tool_id/genelist/",
+      "must": ["GeneList"],
+      "minChars": 500,
+      "note": "Origin host is unreachable from this network; must come back from the Wayback Machine."
+    },
+    {
+      "id": "dead-link",
+      "kind": "error",
+      "url": "https://github.com/torvalds/does-not-exist-zzz",
+      "must": [],
+      "minChars": 0,
+      "note": "A 404 must fail loudly, never be replaced by an archive copy."
+    }
+  ]
+}

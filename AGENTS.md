@@ -69,9 +69,17 @@ cargo build --release                # 产物 target/release/advent-999-search-m
 - 🔴 **必须调用 `.no_proxy()` 才能真正绕过**（2026-09-10 修复的重大 bug）：reqwest 的 `ClientBuilder` 默认 `auto_sys_proxy = true`，`build()` 时无条件 push 一个 system matcher，它会读 **Windows 注册表** `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（`ProxyEnable`/`ProxyServer`）**以及** `HTTP_PROXY`/`HTTPS_PROXY` 环境变量。所以只"不加显式 proxy"是**无效绕过**——用户一旦开系统代理/全局代理，所谓直连的请求仍会走代理。`.proxy(p)` 会顺带把 `auto_sys_proxy` 置 false，`.no_proxy()` 同样（并清空 proxies）。所有"绕过"分支（`config.rs::build_reqwest_client_with_proxy`、`sogou.rs`、`weixin.rs`、`fetch.rs::build_fetch_client`）都必须显式 `builder.no_proxy()`。
 - 验证手法：把 `HTTPS_PROXY` 指向死地址（如 `http://127.0.0.1:1`）跑 MCP——若"直连"域名仍失败，说明绕过没生效（参见仓库根目录的 `ab_test.py`）
 
+### 自动化测试（`cargo test`）
+
+| 位置 | 覆盖 |
+|------|------|
+| `src/**/mod tests` | 纯函数与提取逻辑；`cargo test --offline` 全绿才提交（2026-11-04 起 57 项） |
+| `tests/fixtures/pages/*.html` | 真实页面快照（搜狗 GB2312 升级日志/下载页、Steam 支持 FAQ）。**不要**用改过的 HTML 替换：这些文件钉住"正文必须被抓到"的行为 |
+| `tests/manual/get_page_regression.py [bin]` | `get_page` 端到端回归，用例在 `get_page_dataset.json`：24 个站点 29 个用例（含 SPA 壳、meta 遮蔽、GB2312、脚本内载荷、仅存档可得的站点、必须报错的死链）。链接与断言在 2026-11-04 全部实测通过；改提取/质量闸门后必跑（会访问网络，从仓库根目录执行，串行 + 逐站轮转） |
+
 ### 手工验证脚本（`tests/manual/`，2026-09-10 加入）
 
-仓库无自动化测试，这些脚本用 JSON-RPC 喂 stdin 直接跑二进制，全部**从仓库根目录**执行：
+这些脚本用 JSON-RPC 喂 stdin 直接跑二进制，全部**从仓库根目录**执行：
 
 | 脚本 | 用途 |
 |------|------|
@@ -140,7 +148,7 @@ cargo build --release                # 产物 target/release/advent-999-search-m
 - 启动日志走 stderr（引擎列表、代理/直连域、deepseek 模式识别都会打印）
 - 手动测试：`echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web","arguments":{"query":"test"}}}' | target\release\advent-999-search-mcp.exe`
 - 注意区分引擎无结果（正常）与引擎报错（`SearchError`），两种都算"搜索完成"
-- **无自动化测试**（无 tests/ 目录、无 `#[test]`）：所有验证都靠手工 JSON-RPC 喂 stdin + stderr 日志，改代码后必须按下方流程实测
+- 提取器/质量闸门有 `cargo test` 覆盖（fixtures 在 `tests/fixtures/pages/`）；改 `fetch.rs` 的提取顺序或 `judge_extraction` 后，必须 `cargo test --offline` + `python tests/manual/get_page_regression.py` 双跑
 
 ### 编译与替换 exe 的硬性流程（变更代码后必须遵守）
 
@@ -185,6 +193,8 @@ Linux 资产在 **r7525**（Ubuntu 24.04 x86_64、256 核）构建：
 - 国内到 ghcr.io / GitHub Releases 不稳时：本机 `ssh -R 17890:127.0.0.1:7890 r7525` 反向转发本地代理，服务器侧用 `https_proxy=http://127.0.0.1:17890` 或 `crane`（`crane pull` 后 `docker load`）绕过。
 
 构建后 `scp` 回本机 `target/release/`，按上表命名。`scripts/publish.ps1` 默认在缺少任一 Linux 资产时**直接失败**；只有明确知道自己在做什么时才可用 `-AllowMissingLinux`，平时不要用。
+
+> 一键三平台构建：`scripts/local/build-release-all.ps1`（**本地脚本，已 gitignore**，含主机别名与流程）。它按上面的方式 scp 源码 tar 到 r7525 / pi、在各自的 home 下编译（**不要用 r7525 那块 196G 系统盘**，home 在 /public 的 55T 盘上）、必要时用 `ssh -R 17890:127.0.0.1:7890` 把本机代理借给构建机重试，最后把两个 Linux 二进制拉回 `target/release/` 并改名。
 
 1. 更新 `Cargo.toml` 版本号（`src/main.rs` 的 `serverInfo.version` 已改用 `env!("CARGO_PKG_VERSION")`，不用手改）
 2. `cargo check` 更新 `Cargo.lock`，提交并确认工作区干净
