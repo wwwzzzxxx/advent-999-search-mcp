@@ -466,18 +466,26 @@ fn all_cookies(port: u16, ws_path: &str) -> Result<Vec<BrowserCookie>, String> {
     Ok(out)
 }
 
-struct Ws {
+pub(crate) struct Ws {
     stream: TcpStream,
 }
 
 impl Ws {
-    fn connect(port: u16, path: &str) -> Result<Self, String> {
+    pub(crate) fn connect(port: u16, path: &str) -> Result<Self, String> {
+        Self::connect_with_timeout(port, path, Duration::from_secs(10))
+    }
+
+    pub(crate) fn connect_with_timeout(
+        port: u16,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let addr = format!("127.0.0.1:{}", port);
         let mut stream = TcpStream::connect(&addr)
             .map_err(|e| format!("cannot connect to DevTools at {}: {}", addr, e))?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .and_then(|_| stream.set_write_timeout(Some(Duration::from_secs(10))))
+            .set_read_timeout(Some(timeout))
+            .and_then(|_| stream.set_write_timeout(Some(timeout)))
             .map_err(|e| e.to_string())?;
 
         let key = base64(&nonce16());
@@ -512,7 +520,7 @@ impl Ws {
         Ok(Self { stream })
     }
 
-    fn call(
+    pub(crate) fn call(
         &mut self,
         method: &str,
         params: serde_json::Value,
@@ -625,7 +633,7 @@ impl Ws {
 // Tiny HTTP client for the DevTools HTTP endpoints
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn http_get(port: u16, path: &str) -> Result<String, String> {
+pub(crate) fn http_get(port: u16, path: &str) -> Result<String, String> {
     http_request(port, "GET", path)
 }
 

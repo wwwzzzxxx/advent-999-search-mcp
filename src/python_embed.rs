@@ -94,6 +94,18 @@ pub fn python_exe() -> Result<PathBuf, String> {
     Ok(python_dir()?.join("python.exe"))
 }
 
+/// Interpreter for user-supplied text transforms. Unlike the Go backend,
+/// these scripts do not require the third-party `requests` package.
+pub fn script_python_exe() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("ADVENT_PYTHON_PATH").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    #[cfg(target_os = "windows")]
+    { python_exe() }
+    #[cfg(not(target_os = "windows"))]
+    { Ok(PathBuf::from("python3")) }
+}
+
 /// Path to a system Python 3 interpreter (Linux / macOS).
 ///
 /// The go backend script uses `requests` (urllib3 TLS fingerprint passes

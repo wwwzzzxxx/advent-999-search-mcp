@@ -1,6 +1,6 @@
 [package]
 name = "advent-999-search-mcp"
-version = "0.14.1"
+version = "0.15.0"
 description = "advent-999-search-mcp MCP: web search + local file search (Everything)"
 edition = "2021"
 
@@ -25,3 +25,6 @@ aes = "0.8"
 cipher = "0.4"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

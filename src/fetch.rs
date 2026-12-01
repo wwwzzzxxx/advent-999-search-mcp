@@ -8,7 +8,7 @@ const SKIP_TAGS: &[&str] = &["script", "style", "noscript", "template", "svg", "
 
 /// Tags that represent non-content boilerplate — their children are skipped.
 const NON_CONTENT_TAGS: &[&str] = &["nav", "footer", "header", "aside",
-    "form", "figure", "figcaption", "details", "dialog", "menu", "menuitem"];
+    "form", "figure", "figcaption", "dialog", "menu", "menuitem"];
 
 /// Void (self-closing) elements that shouldn't trigger block-level newlines.
 const VOID_ELEMENTS: &[&str] = &["br", "hr", "img", "input", "area", "base",
@@ -16,7 +16,7 @@ const VOID_ELEMENTS: &[&str] = &["br", "hr", "img", "input", "area", "base",
 
 /// Block-level elements — we add a leading newline before them to separate content.
 const BLOCK_TAGS: &[&str] = &["div", "p", "h1", "h2", "h3", "h4", "h5", "h6",
-    "ul", "ol", "li", "blockquote", "pre", "table", "section", "article",
+    "ul", "ol", "li", "blockquote", "pre", "table", "section", "article", "details", "summary",
     "tr", "hr", "main", "fieldset"];
 
 /// Check if a tag name is in a static list.
@@ -306,41 +306,13 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
 const MIN_CONTENT_LEN: usize = 200;
 /// Direct fetch per-request timeout.
 const DIRECT_FETCH_TIMEOUT_SECS: u64 = 8;
-/// Domains known to require JS rendering — try the server-side reader first.
-const READER_PREFERRED_DOMAINS: &[&str] = &[
-    "developer.aliyun.com",
-    "cloud.tencent.com",
-    "juejin.cn",
-    "zhuanlan.zhihu.com",
-    // SPA / JS-rendered documentation sites
-    "code.visualstudio.com",
-    "docs.github.com",
-    "react.dev",
-    "nextjs.org",
-    "vuejs.org",
-    "angular.io",
-    "svelte.dev",
-    "tailwindcss.com",
-    "vercel.com",
-    "netlify.com",
-    "developer.mozilla.org",
-    // Other JS-heavy sites
-    "medium.com",
-    "dev.to",
-    "hashnode.dev",
-    "notion.so",
-    "figma.com",
-    "docusaurus.io",
-    // Discourse-based forums (have CloudFlare, static HTML needs JS)
-    "linux.do",
-];
-
 /// Domains that are hopeless even with a server-side reader (strong anti-bot).
 /// Note: zhihu.com is handled by signed API, not blocked.
 const BLOCKED_DOMAINS: &[&str] = &[
 ];
 
 /// Result of a fetch operation
+#[derive(Clone)]
 pub struct FetchResult {
     pub url: String,
     pub title: String,
@@ -358,11 +330,9 @@ pub struct FetchResult {
 ///
 /// Strategy:
 /// 1. Domain-specific: Discourse API, CSDN direct, Zhihu signed API.
-/// 2. If domain is JS-heavy (READER_PREFERRED_DOMAINS), try the reader first.
-/// 3. Otherwise try direct HTTP fetch first.
-/// 4. If direct fetch returns low-quality content (SPA shell), use the reader.
-/// 5. If direct fetch fails (403/empty/timeout), use the reader (Firecrawl).
-/// 6. If domain is blocked, return error immediately.
+/// 2. Try direct HTTP with the existing egress / fingerprint ladder.
+/// 3. For an unreadable page, try a local headless browser.
+/// 4. Use Firecrawl only if the local paths fail; PDFs go straight to it.
 pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchError> {
     // ── arXiv paper ID / abs URL → official HTML version ──
     // Must run BEFORE URL parsing: a bare ID like "2401.12345" is not a
@@ -426,7 +396,7 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
             Err(e) => {
                 // zhuanlan can fall back to the reader (useful when no cookies configured)
                 if host.contains("zhuanlan") {
-                    if let Ok(r) = fetch_via_reader(url, config).await {
+                    if let Ok(r) = fetch_browser_or_reader(url, config).await {
                         return Ok(r);
                     }
                 }
@@ -464,7 +434,7 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
         return match fetch_weixin_article(url, config).await {
             Ok(r) => Ok(r),
             Err(e) => {
-                match fetch_via_reader(url, config).await {
+                match fetch_browser_or_reader(url, config).await {
                     Ok(r) => Ok(r),
                     Err(_) => Err(e),
                 }
@@ -479,7 +449,7 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
         return match fetch_sogou_weixin_link(url, config).await {
             Ok(r) => Ok(r),
             Err(e) => {
-                match fetch_via_reader(url, config).await {
+                match fetch_browser_or_reader(url, config).await {
                     Ok(r) => Ok(r),
                     Err(_) => Err(e),
                 }
@@ -487,12 +457,8 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
         };
     }
 
-    // Determine strategy: reader-first or direct-first
-    // Check READER_PREFERRED first (more specific match) before BLOCKED
-    let prefer_reader = READER_PREFERRED_DOMAINS.iter().any(|d| host.contains(d));
-
-    // Quick check for known blocked domains (skip if reader-preferred)
-    if !prefer_reader && BLOCKED_DOMAINS.iter().any(|d| host.contains(d)) {
+    // Quick check for known blocked domains.
+    if BLOCKED_DOMAINS.iter().any(|d| host.contains(d)) {
         if !config.cookies_for(host).is_empty() {
             // User provided cookies, try direct fetch
         } else {
@@ -510,24 +476,7 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
     // so we append them to the page content. Comment fetch is best-effort:
     // failure to get comments never fails the page fetch itself.
     if let Some((owner, repo, number)) = extract_github_issue(url) {
-        let mut result = if prefer_reader {
-            // JS-heavy site → try the reader first, fallback to direct
-            match fetch_via_reader(url, config).await {
-                Ok(r) => r,
-                Err(_) => fetch_direct(url, config).await?,
-            }
-        } else {
-            // Normal site → try direct first, fallback to the reader
-            match fetch_direct(url, config).await {
-                Ok(r) => r,
-                Err(FetchError::PdfDetected(_)) | Err(_) => {
-                    match fetch_via_reader(url, config).await {
-                        Ok(r) => r,
-                        Err(reader_err) => return Err(reader_err),
-                    }
-                }
-            }
-        };
+        let mut result = fetch_direct_browser_reader(url, config).await?;
         if let Ok(comments) = fetch_github_comments(&owner, &repo, &number, config).await {
             if !comments.is_empty() {
                 result.content.push_str(&comments);
@@ -536,20 +485,7 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
         return Ok(result);
     }
 
-    let outcome = if prefer_reader {
-        // JS-heavy site → try the reader first, fallback to direct
-        match fetch_via_reader(url, config).await {
-            Ok(r) => Ok(r),
-            Err(_) => fetch_direct(url, config).await,
-        }
-    } else {
-        // Normal site → try direct first, fallback to the reader
-        match fetch_direct(url, config).await {
-            Ok(r) => Ok(r),
-            // PDF detected / low quality / any other error → the reader.
-            Err(_) => fetch_via_reader(url, config).await,
-        }
-    };
+    let outcome = fetch_direct_browser_reader(url, config).await;
 
     if let Err(err) = &outcome {
         // "The host does not answer from here" is a network fact, not a page
@@ -568,6 +504,94 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
     }
 
     outcome
+}
+
+/// Ordinary pages always try local extraction first. A browser cannot extract
+/// a PDF, so that case still goes directly to the PDF-capable remote reader.
+async fn fetch_direct_browser_reader(url: &str, config: &Config) -> Result<FetchResult, FetchError> {
+    let direct_error = match fetch_direct(url, config).await {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    if !matches!(direct_error, FetchError::PdfDetected(_) | FetchError::InvalidUrl(_) | FetchError::Config(_)) {
+        match fetch_via_local_browser(url, config).await {
+            Ok(result) => return Ok(result),
+            Err(error) => eprintln!("⚠️ Local browser could not extract the page: {}", error),
+        }
+    }
+    // Do not replace a useful local error with a misleading "needs JS" when
+    // no reader is configured.
+    if config.api_key("firecrawl").is_none() {
+        return Err(direct_error);
+    }
+    fetch_via_reader(url, config).await
+}
+
+/// Site-specific APIs sometimes fail before the ordinary HTTP ladder runs.
+async fn fetch_browser_or_reader(url: &str, config: &Config) -> Result<FetchResult, FetchError> {
+    match fetch_via_local_browser(url, config).await {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            eprintln!("⚠️ Local browser could not extract the page: {}", error);
+            if config.api_key("firecrawl").is_none() { Err(error) }
+            else { fetch_via_reader(url, config).await }
+        }
+    }
+}
+
+async fn fetch_via_local_browser(url: &str, config: &Config) -> Result<FetchResult, FetchError> {
+    let page = crate::browser_render::render(url, config).await
+        .map_err(FetchError::Network)?;
+    let final_url = url::Url::parse(&page.url).map_err(|e| FetchError::Parse(e.to_string()))?;
+    let domain = final_url.host_str().ok_or_else(|| FetchError::Parse("rendered page has no host".into()))?;
+    let result = finish_response(
+        url,
+        domain,
+        &detect_site(domain),
+        page.status_code,
+        "text/html; charset=utf-8",
+        page.html.as_bytes(),
+        "local-browser",
+    )?;
+    // A failed hydration can leave only a navigation menu and the page title.
+    // Such a page may be small enough to escape the HTML-size quality gate.
+    if result.status_code < 400 && rendered_navigation_only(&result.content) {
+        return Err(FetchError::LowQuality(
+            "local browser rendered a navigation-only page".into(),
+            result.content,
+        ));
+    }
+    Ok(result)
+}
+
+/// Catch a short, link-dominated browser result before declaring it a page.
+/// Long documents and pages without several navigation links are unchanged.
+fn rendered_navigation_only(content: &str) -> bool {
+    let nonspace = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    // Images inside links produce `[![alt](image) label](target)`. Flatten the
+    // images first so the surrounding link is counted as a single link.
+    let mut flattened = String::with_capacity(content.len());
+    let mut images = content;
+    while let Some(open) = images.find("![") {
+        let Some(sep) = images[open + 2..].find("](").map(|i| i + open + 2) else { break };
+        let Some(close) = images[sep + 2..].find(')').map(|i| i + sep + 2) else { break };
+        flattened.push_str(&images[..open]);
+        flattened.push_str(&images[open + 2..sep]);
+        images = &images[close + 1..];
+    }
+    flattened.push_str(images);
+    let (mut links, mut linked_chars, mut other_chars) = (0, 0, 0);
+    let mut rest = flattened.as_str();
+    while let Some(open) = rest.find('[') {
+        let Some(sep) = rest[open + 1..].find("](").map(|i| i + open + 1) else { break };
+        let Some(close) = rest[sep + 2..].find(')').map(|i| i + sep + 2) else { break };
+        other_chars += nonspace(&rest[..open]);
+        linked_chars += nonspace(&rest[open + 1..sep]);
+        links += 1;
+        rest = &rest[close + 1..];
+    }
+    other_chars += nonspace(rest);
+    linked_chars + other_chars < 800 && links >= 3 && linked_chars >= other_chars
 }
 
 /// Decide whether an archived copy is worth trying.
@@ -2525,7 +2549,7 @@ fn finish_response(
 
     // SPA shell detection: if raw HTML looks JS-rendered, skip extraction
     // and fall back to the reader, which can execute JavaScript.
-    if detect_spa_shell(&html) {
+    if via != "local-browser" && detect_spa_shell(&html) {
         return Err(FetchError::LowQuality(
             "Page appears to be a JS-rendered SPA shell; needs a rendering reader".into(),
             String::new(),
@@ -2935,12 +2959,8 @@ fn extract_weixin_content(html: &str) -> String {
 }
 
 // ─── Reader fallback: Firecrawl scrape ───
-//
-// Server-side rendering covers SPA shells, anti-bot walls and PDFs. It has to
-// be somebody else's egress: Cloudflare rejects this network's IP, and running
-// a headless browser locally does not change the address that gets challenged
-// (measured 2026-10: local Chrome rendered mcmod/spark, but npm, marktechpost
-// and linux.do all answered with a Turnstile wall, and huggingface took 197s).
+// Local rendering runs first where appropriate. A remote reader remains useful
+// for PDFs and pages blocked by the local network or browser fingerprint.
 async fn fetch_via_reader(url: &str, config: &Config) -> Result<FetchResult, FetchError> {
     if config.api_key("firecrawl").is_none() {
         return Err(FetchError::Blocked(
@@ -4671,6 +4691,38 @@ mod tests {
             "body text was shadowed by the meta description: {content:?}"
         );
         assert!(!content.contains("Short site blurb"));
+    }
+
+    #[test]
+    fn api_documentation_keeps_nested_details_without_navigation() {
+        let fields = (0..24).map(|i| format!(
+            "<details><summary>field_{i}</summary><p>Field {i} is required when creating a version and describes the request payload.</p></details>"
+        )).collect::<String>();
+        let html = format!(
+            "<html><head><title>Create a version</title></head><body>\
+             <nav>Navigation should not be included</nav><main><h1>Create a version</h1>\
+             <p>Send a request to create a version of the project.</p>{fields}\
+             <details><summary>project_id</summary><p>The project identifier must be supplied.</p></details>\
+             </main></body></html>"
+        );
+        let content = extract(&html, "docs.example.com");
+        assert!(content.contains("project_id"), "nested API parameter was omitted");
+        assert!(content.contains("field_23"), "folded fields were omitted");
+        assert!(!content.contains("Navigation should not be included"));
+        assert!(judge_extraction(&html, "Create a version", &content).is_ok());
+    }
+
+    #[test]
+    fn rendered_menu_and_title_do_not_count_as_a_document() {
+        let menu = "首页\n\n[我的花园世界\n我的花园世界](/a)\n\n[使命召唤手游\n使命召唤手游](/b)\n\n[心动小镇\n心动小镇](/c)\n\n标题";
+        assert!(rendered_navigation_only(menu));
+        let long_urls = menu.replace("/a", &format!("/{}", "tracking".repeat(150)));
+        assert!(rendered_navigation_only(&long_urls));
+        let image_menu = "[![首页](https://cdn.example/icon.jpg)\n首页](/a)\n[![游戏](https://cdn.example/icon.jpg)\n游戏](/b)\n[![社区](https://cdn.example/icon.jpg)\n社区](/c)\n标题";
+        assert!(rendered_navigation_only(image_menu));
+        let article = format!("{menu}\n\n{}", "这是一段有实质内容的正文，不是导航菜单。".repeat(10));
+        assert!(!rendered_navigation_only(&article));
+        assert!(!rendered_navigation_only("A short article with no links remains a valid document."));
     }
 
     #[test]

@@ -223,7 +223,10 @@ ENGRAM_MCP_ARGS_JSON='["mcp","--tools=agent"]'
 | `IEEE_API_KEY` | 否 | — | IEEE Xplore 元数据搜索 API 密钥（[developer.ieee.org](https://developer.ieee.org)）——启用 `ieee` 引擎 |
 | `CURL_IMPERSONATE_PATH` | 否 | `%LOCALAPPDATA%\advent-mcp\bin\curl-impersonate.exe` | 可选的 [curl-impersonate](https://github.com/lexiforest/curl-impersonate) v2 二进制（支持 `--impersonate`）。启用"浏览器指纹"这一级：同一条连接、真实 Chrome 的 TLS/JA4 握手。没有它这一级自动跳过 |
 | `CURL_IMPERSONATE_PROFILE` | 否 | `chrome150` | 传给 `--impersonate` 的档位。2026-10 实测 chrome136 及更旧仍会被 Cloudflare 挑战 |
-| `FIRECRAWL_API_KEY` | 否 | — | Firecrawl API 密钥（[firecrawl.dev](https://www.firecrawl.dev)）——启用 `firecrawl` 引擎。免费：1,000 credits/月（≈500 次搜索） |
+| `ADVENT_LOCAL_BROWSER` | 否 | `1` | 设为 `0` 可关闭 `get_page` 的本地无头浏览器渲染 |
+| `ADVENT_BROWSER_PATH` | 否 | 自动检测 | 本地渲染使用的 Chromium 兼容浏览器路径；已安装的 Chrome、Edge、Chromium 可自动发现 |
+| `ADVENT_PYTHON_PATH` | 否 | Windows 使用内置 Python，其余平台用 `python3` | `get_page` 可选 Python 处理使用的解释器；可指定其他已安装所需库的环境 |
+| `FIRECRAWL_API_KEY` | 否 | — | Firecrawl API 密钥（[firecrawl.dev](https://www.firecrawl.dev)）——启用 `firecrawl` 搜索引擎和远程网页兜底。免费：1,000 credits/月（≈500 次搜索） |
 | `OCTEN_API_KEY` | 否 | — | Octen Search API 密钥（[octen.ai](https://octen.ai)）——启用 `octen` 引擎。只有一次性 $5 注册余额 |
 | `PARALLEL_API_KEY` | 否 | — | Parallel Search API 密钥（[platform.parallel.ai](https://platform.parallel.ai)）——启用 `parallel` 引擎。新账号一次性送 $20；每月 $5 免费额度需要绑卡 |
 | `SERPER_API_KEY` | 否 | — | Serper.dev API 密钥（[serper.dev](https://serper.dev)）——启用 `serper` 引擎，返回真实 Google SERP。注册送 2,500 次、不绑卡，之后 $1/1k。用于替代被反爬拦死的 startpage |
@@ -466,7 +469,8 @@ foldersOnly   (boolean)        — 仅文件夹
 ### `get_page` — 网页抓取
 
 ```
-url       (string, 必填)       — 要抓取的 URL，或 arXiv 论文号
+url       (string)              — 要抓取的 URL，或 arXiv 论文号
+urls      (string[], 1-10)      — 一次抓取多个 URL/论文号
 maxLength (number, 最大 200000) — 最大内容长度
 startChar (number)              — 从该字符偏移开始读（0-based）
 endChar   (number)              — 读到该偏移为止（不含）
@@ -477,7 +481,29 @@ matchCase (boolean, 默认 false) — 是否区分大小写（仅 ASCII）
 highlights (string)             — 用于排序段落的查询（highlights 模式）
 maxHighlights (number, 默认 5, 最大 20) — highlights 模式最多返回的片段数
 includeLinks (boolean, 默认 false) — 保留 Markdown 超链接 [text](url)；默认剥离为可见文本以省 token
+python    (string, 可选)        — 对完整抓取文本执行 Python，再返回处理结果
+refresh   (boolean, 默认 false) — 跳过三分钟页面缓存，重新抓取
 ```
+
+**Python 处理与缓存。** 传入 `python` 后，完整抓取文本会作为字符串 `text`
+交给本机 Python，用 `print(...)` 输出需要的结果。之后才执行 `find` / `highlights`
+或按 `startChar`、`endChar`、`maxLength` 截取；字符偏移和 `totalLength` 指处理后
+的文本。省略 `python` 时返回原来的未处理内容。批量抓取时，同一脚本分别处理每个页面。
+例如：
+
+```json
+{"url":"https://example.com/captions.srt","python":"print('\\n'.join(line for line in text.splitlines() if '-->' not in line and line.strip()))","maxLength":12000}
+```
+
+该示例去掉时间轴和空行，不会去掉字幕序号。Python 以运行 MCP 的用户权限执行，
+不是安全沙箱。单次执行限时 15 秒、标准输出最多 4 MiB；执行结束时会清理其子进程。
+失败时会返回错误信息，不会丢掉已抓取的页面。Windows 默认使用内置 Python，需要其他第三方库时可通过
+`ADVENT_PYTHON_PATH` 指定其他 Python 环境。
+
+抓取成功的页面在内存中缓存三分钟，缓存的是执行 Python 和截取之前的全文，因此
+分页或修改脚本重试无需再次抓网页。缓存按 MCP 进程独立，最多 64 页、32 MiB；
+Cookie 变化会使缓存失效，抓取失败或 HTTP 错误页不缓存。`refresh: true` 可强制
+重新抓取，成功后覆盖缓存；返回的 `pythonApplied` 标记说明是否执行了 Python。
 
 **X / Twitter 规则。** 存有 x.com 登录 Cookie 时，`x.com/<user>` 和
 `x.com/<user>/status/<id>`（含 `twitter.com`）不再当普通网页抓取，而是经
@@ -525,14 +551,15 @@ find 模式（服务端子串搜索，省 token）：设置 `find` 后先正常�
 - **YouTube 视频**（`youtube.com/watch?v=ID`、`shorts`/`live`/`embed`、`youtu.be/ID`）→ 经 Innertube ANDROID player API 返回字幕轨 SRT（匿名即可，无需登录；需可出境的代理）。选轨优先级：手动英文 > 手动任意语言 > 自动英文 > 首个。非视频页（频道、播放列表、搜索页）回落通用抓取
 - **arXiv 论文** → 接受论文号（`2401.12345`、`arXiv:2401.12345` 或 `arxiv.org/abs/...` 链接），返回论文 HTML 内容（优先官方 `arxiv.org/html/` 转换版，老论文自动降级到 ar5iv）
 - **MediaWiki wiki**（`minecraft.wiki`、`zh.minecraft.wiki`、`*.wiki.gg`、Fandom）→ 走 `api.php` 纯文本接口，约 0.5 秒拿到干净正文，既绕开 Cloudflare 验证页，也不用渲染 20 万字符的整页
-- **JS 密集型站点 / 反爬墙 / PDF** → 逐级升级：先用另一条出口（直连 ↔ 代理）重试，再用 `curl-impersonate` 重放一次（可选二进制，真实浏览器的 TLS/JA4 + HTTP-2 指纹），最后才用 Firecrawl（`FIRECRAWL_API_KEY`，每页 1 credit）。403 多数是"谁在问"的问题，不是页面坏了，所以先用便宜的手段
+- **JS 密集型站点 / 反爬墙** → 先走 HTTP 和现有出口/指纹重试，再尝试本机 Chrome、Edge 或 Chromium 无头渲染，最后才使用已配置的 Firecrawl。本地浏览器使用临时配置及已有的按域 Cookie；因缓存不保留原始标志，导入的 Cookie 均设为 HttpOnly。带认证信息的代理 URL 会跳过本地渲染。浏览器是否安装、登录状态和反爬策略仍会影响结果。
+- **PDF** → 继续交给支持 PDF 的 Firecrawl；不会把本地浏览器的 PDF 查看器当成文档正文。
 - **普通站点** → 直接 HTTP + HTML 转 Markdown
 
 ### 抓取日志
 
 设置 `ADVENT_FETCH_LOG=1` 后，每次抓取会向 `%LOCALAPPDATA%\advent-mcp\fetch-log.jsonl`
 追加一行 JSON（可用 `ADVENT_FETCH_LOG_PATH` 改路径）。字段包括：链接、host、成败、HTTP 状态码、
-正文总字符数 / 实际返回字符数、耗时、抓取路径（`direct`、`firecrawl`、`mediawiki-api`、`zhihu-api`…），以及本次附带的
+正文总字符数 / 实际返回字符数、耗时、抓取路径（`direct`、`local-browser`、`firecrawl`、`mediawiki-api`、`zhihu-api`…），以及本次附带的
 **Cookie 名字**。Cookie 值和响应正文永不写入。
 
 ```jsonc

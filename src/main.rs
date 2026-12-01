@@ -6,10 +6,13 @@ mod snippets;
 mod engines;
 mod local_search;
 mod fetch;
+mod page_cache;
+mod text_transform;
 mod python_embed;
 mod anubis;
 mod cookie_cache;
 mod browser_cookies;
+mod browser_render;
 mod fetch_log;
 mod search_log;
 mod throttle;
@@ -409,6 +412,15 @@ fn list_tools(config: &Config) -> Vec<Value> {
                 "includeLinks": {
                     "type": "boolean",
                     "description": "Keep markdown hyperlinks [text](url) in the returned content. Default false: links are stripped to their visible text to save tokens.",
+                    "default": false
+                },
+                "python": {
+                    "type": "string",
+                    "description": "Optional Python code run locally with the MCP user's privileges (not a sandbox). The complete extracted text is available as the string `text`; print the desired result to stdout. Runs before find/highlights and startChar/endChar/maxLength. The same code is run separately for each URL; repeat the same deterministic code when paginating its output. Omit to return unprocessed content."
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Fetch a fresh page instead of reusing the process-local 3-minute page cache. A successful fresh fetch replaces the cached page.",
                     "default": false
                 }
             },
@@ -1684,6 +1696,12 @@ async fn handle_fetch(args: &Value, config: &Config) -> String {
     {
         return json_error("highlights must not be empty");
     }
+    if args.get("python").is_some_and(|value| !value.is_null() && !value.is_string()) {
+        return json_error("python must be a string");
+    }
+    if args.get("refresh").is_some_and(|value| !value.is_boolean()) {
+        return json_error("refresh must be a boolean");
+    }
 
     let n = urls.len();
     let explicit_max = args["maxLength"].as_f64().map(|v| v as usize);
@@ -1720,7 +1738,6 @@ async fn handle_fetch(args: &Value, config: &Config) -> String {
         let budget_matches = budget.max_matches;
         let budget_highlights = budget.max_highlights;
         set.spawn(async move {
-            let _permits = fetch_permits(&url).await;
             let b = FetchBudget {
                 max_length: budget_len,
                 max_matches: budget_matches,
@@ -1756,6 +1773,59 @@ async fn handle_fetch(args: &Value, config: &Config) -> String {
         "results": results,
     }))
     .unwrap_or_default()
+}
+
+/// Cache the fetched page, not a script result or a particular output window.
+/// The per-host permit and second lookup coalesce concurrent requests for the
+/// same URL, including requests arriving in separate MCP tool calls.
+async fn fetch_page_cached(
+    url: &str,
+    config: &Config,
+    refresh: bool,
+    retried: &std::sync::atomic::AtomicBool,
+) -> Result<(fetch::FetchResult, bool), fetch::FetchError> {
+    if !refresh {
+        if let Some(identity) = page_cache::identity(config) {
+            if let Some(page) = page_cache::get(url, identity) {
+                if page_cache::identity(config) == Some(identity) {
+                    return Ok((page, true));
+                }
+            }
+        }
+    }
+    let _permits = fetch_permits(url).await;
+    let identity = page_cache::identity(config);
+    if !refresh {
+        if let Some(identity) = identity {
+            if let Some(page) = page_cache::get(url, identity) {
+                if page_cache::identity(config) == Some(identity) {
+                    return Ok((page, true));
+                }
+            }
+        }
+    }
+    let mut outcome = match crate::x::fetch_page(url, config).await {
+        Some(Ok(result)) => Ok(result),
+        Some(Err(e)) => {
+            eprintln!("⚠️ x: {} — falling back to normal fetch for {}", e, url);
+            fetch::fetch_url(url, config).await
+        }
+        None => fetch::fetch_url(url, config).await,
+    };
+    if matches!(outcome, Err(fetch::FetchError::Timeout)) {
+        eprintln!("⏱️ Timeout on first attempt, retrying once...");
+        retried.store(true, std::sync::atomic::Ordering::Relaxed);
+        outcome = fetch::fetch_url(url, config).await;
+    }
+    let result = outcome?;
+    if (200..300).contains(&result.status_code) && !result.content.is_empty() {
+        if let Some(identity) = identity {
+            if page_cache::identity(config) == Some(identity) {
+                page_cache::insert(url, identity, result.clone());
+            }
+        }
+    }
+    Ok((result, false))
 }
 
 /// Fetch and shape one URL. The returned object matches the single-URL
@@ -1821,26 +1891,8 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
         });
     };
 
-    // One automatic retry on timeout — Sogou redirect chains occasionally
-    // exceed the fetch timeout on the first attempt.
-    // X/Twitter: a logged-in session lets twscrape render the profile or post
-    // as structured markdown. `None` means "not ours" (guest, other URL, or
-    // twscrape absent) and the normal HTTP path runs unchanged.
-    let mut fetch_result = match crate::x::fetch_page(url, config).await {
-        Some(Ok(result)) => Ok(result),
-        Some(Err(e)) => {
-            eprintln!("⚠️ x: {} — falling back to normal fetch for {}", e, url);
-            fetch::fetch_url(url, config).await
-        }
-        None => fetch::fetch_url(url, config).await,
-    };
-    if matches!(fetch_result, Err(fetch::FetchError::Timeout)) {
-        eprintln!("⏱️ Timeout on first attempt, retrying once...");
-        retried.store(true, std::sync::atomic::Ordering::Relaxed);
-        fetch_result = fetch::fetch_url(url, config).await;
-    }
-
-    let result = match fetch_result {
+    let refresh = args["refresh"].as_bool().unwrap_or(false);
+    let (result, cached) = match fetch_page_cached(url, config, refresh, &retried).await {
         Ok(result) => result,
         Err(e) => {
             eprintln!("❌ Fetch failed for {}: {}", url, e);
@@ -1852,7 +1904,25 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
         }
     };
 
-    let full = fetch::apply_link_policy(result.content, &result.content_type, keep_links);
+    let via = if cached { "memory-cache" } else { result.via.as_str() };
+    let mut full = fetch::apply_link_policy(result.content, &result.content_type, keep_links);
+    let python = args["python"].as_str();
+    if let Some(code) = python {
+        match text_transform::run(code, &full).await {
+            Ok(output) => full = output,
+            Err(error) => {
+                // Do not persist Python stderr: it may contain page text.
+                log(&result.site_name, false, Some(result.status_code), Some("Python postprocessing failed"),
+                    full.chars().count(), 0, false, via);
+                return serde_json::json!({
+                    "url": result.url, "statusCode": result.status_code,
+                    "error": error,
+                    "hint": "Retry with corrected Python, or omit python. Cacheable fetched pages are kept for three minutes."
+                });
+            }
+        }
+    }
+    let python_empty = python.is_some() && full.trim().is_empty();
     let total = full.chars().count();
 
     // ── find mode: literal substring search over the fetched text ──
@@ -1939,6 +2009,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
             "site": result.site_name,
             "contentType": result.content_type,
             "statusCode": result.status_code,
+            "pythonApplied": python.is_some(),
             "find": needle,
             "matchCase": match_case,
             "contextChars": context_chars,
@@ -1965,7 +2036,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
             total,
             returned,
             truncated,
-            &result.via,
+            via,
         );
         return response;
     }
@@ -2004,6 +2075,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
             "site": result.site_name,
             "contentType": result.content_type,
             "statusCode": result.status_code,
+            "pythonApplied": python.is_some(),
             "highlights": hq,
             "contextChars": context_chars,
             "totalLength": total,
@@ -2024,7 +2096,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
             total,
             returned,
             false,
-            &result.via,
+            via,
         );
         return response;
     }
@@ -2073,7 +2145,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
         total,
         returned,
         truncated,
-        &result.via,
+        via,
     );
 
     let mut response = serde_json::json!({
@@ -2083,6 +2155,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
         "content": content,
         "contentType": result.content_type,
         "statusCode": result.status_code,
+        "pythonApplied": python.is_some(),
         "startChar": start,
         "endChar": actual_end,
         "totalLength": total,
@@ -2094,6 +2167,9 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
         response["hint"] = serde_json::json!(
             "The URL may be wrong, deleted, or private. Verify the link before quoting this text: the content field holds the server's error page, not the document."
         );
+    }
+    if python_empty && response.get("hint").is_none() {
+        response["hint"] = serde_json::json!("Python produced no output. Retry with different code or omit python; a cacheable page is kept for three minutes.");
     }
     response
 }

@@ -227,7 +227,10 @@ Edit `opencode.json`:
 | `IEEE_API_KEY` | No | — | IEEE Xplore Metadata Search API key ([developer.ieee.org](https://developer.ieee.org)) — enables the `ieee` engine |
 | `CURL_IMPERSONATE_PATH` | No | `%LOCALAPPDATA%\advent-mcp\bin\curl-impersonate.exe` | Optional [curl-impersonate](https://github.com/lexiforest/curl-impersonate) build (v2, `--impersonate` support). Enables the browser-fingerprint rung: same connection, a real Chrome TLS/JA4 handshake. Without it that rung is silently skipped |
 | `CURL_IMPERSONATE_PROFILE` | No | `chrome150` | Profile passed to `--impersonate`. Older profiles (chrome136 and below) were still challenged by Cloudflare in 2026-10 |
-| `FIRECRAWL_API_KEY` | No | — | Firecrawl API key ([firecrawl.dev](https://www.firecrawl.dev)) — enables the `firecrawl` engine. Free: 1,000 credits/month (≈500 searches) |
+| `ADVENT_LOCAL_BROWSER` | No | `1` | Set to `0` to disable local headless-browser rendering in `get_page` |
+| `ADVENT_BROWSER_PATH` | No | auto-detect | Path to a Chromium-compatible browser used for local rendering; Chrome, Edge and Chromium are detected automatically when installed |
+| `ADVENT_PYTHON_PATH` | No | embedded Python on Windows; `python3` elsewhere | Interpreter for optional `get_page` Python processing. Set this to use another environment and its installed libraries |
+| `FIRECRAWL_API_KEY` | No | — | Firecrawl API key ([firecrawl.dev](https://www.firecrawl.dev)) — enables the `firecrawl` engine and remote page fallback. Free: 1,000 credits/month (≈500 searches) |
 | `OCTEN_API_KEY` | No | — | Octen Search API key ([octen.ai](https://octen.ai)) — enables the `octen` engine. Only a one-time $5 signup balance |
 | `PARALLEL_API_KEY` | No | — | Parallel Search API key ([platform.parallel.ai](https://platform.parallel.ai)) — enables the `parallel` engine. New accounts get a one-time $20 credit; the $5/month free credit needs a payment method |
 | `SERPER_API_KEY` | No | — | Serper.dev API key ([serper.dev](https://serper.dev)) — enables the `serper` engine, which returns real Google SERP results. 2,500 free queries on signup, no card; then $1/1k. Replaces the blocked startpage scraper |
@@ -501,7 +504,34 @@ matchCase (boolean, default false) — Case-sensitive matching (ASCII only)
 highlights (string)             — Query to rank passages against (highlights mode)
 maxHighlights (number, default 5, max 20) — Max snippets in highlights mode
 includeLinks (boolean, default false) — Keep markdown hyperlinks [text](url); by default links are stripped to their visible text to save tokens
+python    (string, optional)    — Run Python on the complete extracted text before returning a window
+refresh   (boolean, default false) — Bypass the three-minute page cache and fetch again
 ```
+
+**Python processing and cache.** With `python`, the local Python process receives
+the full extracted text as `text`; use `print(...)` to write the desired result.
+The output is then used by `find` / `highlights` or sliced by `startChar`,
+`endChar` and `maxLength`. Offsets and `totalLength` refer to the processed text.
+Omit `python` for the normal unprocessed result. For a batch, the same script
+runs separately for each page. For example:
+
+```json
+{"url":"https://example.com/captions.srt","python":"print('\\n'.join(line for line in text.splitlines() if '-->' not in line and line.strip()))","maxLength":12000}
+```
+
+This example removes timestamp lines and blank lines; it does not remove cue
+numbers. Python runs with the MCP user's local privileges, not in a sandbox.
+Each execution has a 15-second timeout and a 4 MiB stdout limit; its child
+processes are cleaned up when it ends. Errors include diagnostics and do not
+discard the fetched page. Windows uses the embedded
+Python by default; `ADVENT_PYTHON_PATH` selects an environment with other packages.
+
+Successful fetched pages are kept in memory for three minutes, before Python
+or output shaping, so repeated windows and script retries do not re-fetch.
+The cache is private to each MCP process, holds at most 64 entries / 32 MiB,
+and is invalidated when stored cookies change. Failures and HTTP error pages
+are not cached. `refresh: true` forces a fresh fetch; a successful refresh
+replaces the entry. Responses include a `pythonApplied` flag.
 
 **X / Twitter rule.** `x.com/<user>` and `x.com/<user>/status/<id>` (also
 `twitter.com`) are not scraped as HTML when x.com login cookies are present:
@@ -557,7 +587,8 @@ Smart fetching strategy:
 - **YouTube videos** (`youtube.com/watch?v=ID`, `/shorts/ID`, `/live/ID`, `/embed/ID`, `youtu.be/ID`) → caption track returned as SRT via the Innertube ANDROID player API (anonymous, no login; needs proxy egress outside mainland China). Track priority: manual English > manual any language > auto English > first available. Non-video pages (channel, playlist, search) fall through to the generic fetch path
 - **arXiv papers** → accepts a paper ID (`2401.12345`, `arXiv:2401.12345`, or an `arxiv.org/abs/...` URL) and returns the paper's HTML content (official `arxiv.org/html/` conversion, falling back to ar5iv for older papers)
 - **MediaWiki wikis** (`minecraft.wiki`, `zh.minecraft.wiki`, `*.wiki.gg`, Fandom) → `api.php` extracts: clean plain text in ~0.5s, instead of a Cloudflare challenge page or a 200k-character render
-- **JS-heavy sites / anti-bot walls / PDFs** → escalation ladder: retry the same URL on the other egress (direct ↔ proxy), then replay it with `curl-impersonate` (optional binary, real browser TLS/JA4 + HTTP-2 fingerprint), and only then Firecrawl (`FIRECRAWL_API_KEY`, 1 credit per page). A 403 usually means "who is asking", not "the page is broken", so the cheap rungs come first
+- **JS-heavy sites / anti-bot walls** → direct HTTP and the egress/fingerprint retries first, then a locally installed Chrome, Edge or Chromium in headless mode, and finally Firecrawl if configured. The browser uses a disposable profile and the existing domain-scoped cookies; imported cookies are HttpOnly because their original flags are unknown. An authenticated proxy URL skips local rendering. Browser availability, login and anti-bot policies still affect results.
+- **PDFs** → Firecrawl remains the PDF-capable fallback; a local browser DOM is not treated as the document text.
 - **Normal sites** → direct HTTP with HTML-to-Markdown
 
 ### Fetch log
@@ -566,7 +597,7 @@ Set `ADVENT_FETCH_LOG=1` to append one JSON object per fetch to
 `%LOCALAPPDATA%\advent-mcp\fetch-log.jsonl` (override with
 `ADVENT_FETCH_LOG_PATH`). It records the URL, host, ok/failure, HTTP status,
 extracted and returned character counts, duration, which strategy produced the
-content (`direct`, `firecrawl`, `mediawiki-api`, `zhihu-api`, ...) and the **names** of the stored
+content (`direct`, `local-browser`, `firecrawl`, `mediawiki-api`, `zhihu-api`, ...) and the **names** of the stored
 cookies that were attached. Cookie values and response bodies are never logged.
 
 ```jsonc
