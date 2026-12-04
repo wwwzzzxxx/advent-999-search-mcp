@@ -32,6 +32,12 @@ pub struct Config {
     /// Minimum spacing between consecutive `twscrape` calls, in ms.
     /// A random 0–3s jitter is added on top so the cadence is not robotic.
     pub x_min_interval_ms: u64,
+    /// When true, a batched `web` call (several `queries`) runs the `x`
+    /// engine for at most one query. Every `twscrape` call is serialized and
+    /// spaced by `x_min_interval_ms`, so N queries would otherwise stack N
+    /// waits and drag the whole response out. Off by default: every query may
+    /// still use x.
+    pub x_once_per_batch: bool,
     /// Cookies seeded from the legacy `FETCH_COOKIES` env var, already split
     /// by owning domain. Requests only receive the entries matching their own
     /// host — see [`Config::cookies_for`].
@@ -207,6 +213,14 @@ impl Config {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(8000);
+        let x_once_per_batch = env::var("X_ONCE_PER_BATCH")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
 
         // Anti-bot session cookies (sogou/weixin SNUID & friends) live in a
         // small local file rather than an env var, so refreshing them takes
@@ -225,6 +239,7 @@ impl Config {
             env_cookies,
             twscrape_path,
             x_min_interval_ms,
+            x_once_per_batch,
             fetch_timeout_secs: fetch_timeout,
             deepseek_api_key,
             deepseek_api_mode,

@@ -1308,6 +1308,10 @@ async fn handle_web_queries(
     let mut set = tokio::task::JoinSet::new();
     // qi -> engines that got no share of that topic's limit
     let mut skipped_by_query: Vec<Vec<String>> = (0..subs.len()).map(|_| Vec::new()).collect();
+    // qi -> the x engine was skipped because another query already used it
+    let mut x_skipped_by_query: Vec<bool> = vec![false; subs.len()];
+    // X: opt-in "one query per batch" (X_ONCE_PER_BATCH).
+    let mut x_used = false;
     for (qi, entry) in subs.iter().enumerate() {
         let Some(sub) = entry.sub.as_ref() else { continue };
         let n_engines = sub.engines.len();
@@ -1331,8 +1335,30 @@ async fn handle_web_queries(
                 });
                 continue;
             }
+            // X_ONCE_PER_BATCH: twscrape calls are serialized and spaced by
+            // X_MIN_INTERVAL_MS, so N queries would stack N waits. Run x for
+            // the first query that can use it and report the rest as skipped.
+            if config.x_once_per_batch && engine_name == "x" && x_used {
+                x_skipped_by_query[qi] = true;
+                search_log::write(&search_log::Entry {
+                    query: &sub.query,
+                    engine: engine_name,
+                    ok: false,
+                    results: 0,
+                    duration_ms: 0,
+                    limit: sub.limit,
+                    share: 0,
+                    batch: qi + 1,
+                    code: "skipped",
+                    error: Some("x runs at most once per batch (X_ONCE_PER_BATCH=1)"),
+                });
+                continue;
+            }
             match engine_map.iter().find(|e| e.name() == engine_name) {
                 Some(engine) => {
+                    if config.x_once_per_batch && engine_name == "x" {
+                        x_used = true;
+                    }
                     let engine = engine.clone();
                     let q = sub.query.clone();
                     let o = sub.opts.clone();
@@ -1483,6 +1509,13 @@ async fn handle_web_queries(
             &skipped_by_query[qi],
         ) {
             obj["warnings"] = serde_json::json!([w]);
+        }
+        if x_skipped_by_query[qi] {
+            let note = "x runs at most once per batch (X_ONCE_PER_BATCH=1); skipped for this query to avoid stacking serialized twscrape calls";
+            match obj.get_mut("warnings") {
+                Some(Value::Array(arr)) => arr.push(serde_json::json!(note)),
+                _ => obj["warnings"] = serde_json::json!([note]),
+            }
         }
         if sub.do_dedupe && duplicates_removed > 0 {
             obj["duplicatesRemoved"] = serde_json::json!(duplicates_removed);

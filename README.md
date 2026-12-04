@@ -141,8 +141,9 @@ APIFY_API_KEY=apify_api_your_token
 # IMPORTANT: if you set this, include every engine you want — including
 # deepseek / serper once their keys are configured.
 # This is the recommended set: bing, juejin and startpage are left out
-# because their measured recall was near zero.
-ALLOWED_SEARCH_ENGINES=exa,serper,apify,csdn,sogou,weixin,dblp,cnki,duckduckgo,deepseek,ieee,x,firecrawl,octen,parallel
+# because their measured recall was near zero; duckduckgo (frequent anti-bot
+# blocks) and apify (30-80s per call) are left out as well.
+ALLOWED_SEARCH_ENGINES=exa,serper,csdn,sogou,weixin,dblp,cnki,deepseek,ieee,x,firecrawl,octen,parallel
 
 # Optional — browser cookies for fetching authenticated pages (e.g. zhihu.com)
 # Same format as the HTTP Cookie header:
@@ -245,6 +246,7 @@ Edit `opencode.json`:
 | `EVERYTHING_ES_PATH` | No | — | Path to ES.exe (required to enable local search) |
 | `TWSCRAPE_PATH` | No | `twscrape` | `twscrape` executable used for X/Twitter reads. Install with `uv tool install twscrape`; when it is missing (or no x.com login cookies are stored) `get_page` falls back to the public SSR page |
 | `X_MIN_INTERVAL_MS` | No | `8000` | Minimum spacing between consecutive `twscrape` calls, in ms; a random 0–3s jitter is added. X rate-limits per endpoint and per account, so calls are also serialized |
+| `X_ONCE_PER_BATCH` | No | unset (off) | When `1`, a batched `web` call with several `queries` runs the `x` engine for at most one query; the rest are skipped with a warning. Avoids stacking N serialized `twscrape` waits (each `X_MIN_INTERVAL_MS` apart) in one response. Default off: every query may use x |
 | `ADVENT_ENGRAM_ENABLED` | No | `0` | Set to `1` to allow Engram memories in `web` results; off by default. Pass `includeEngram: false` per call to skip |
 | `ENGRAM_MCP_COMMAND` | No | `engram` | Executable or launcher for the Engram stdio MCP |
 | `ENGRAM_MCP_ARGS_JSON` | No | `["mcp","--tools=agent"]` | JSON array of arguments passed to the Engram MCP launcher |

@@ -137,8 +137,9 @@ APIFY_API_KEY=apify_api_你的令牌
 # （可选）限制可用引擎（逗号分隔）
 # 重要：如果设置了这个变量，务必把想用的引擎都写进去——
 # 包括配置了 key 后的 deepseek / serper。
-# 下面是"推荐组合"：去掉了实测召回很差的 bing、juejin、startpage。
-ALLOWED_SEARCH_ENGINES=exa,serper,apify,csdn,sogou,weixin,dblp,cnki,duckduckgo,deepseek,ieee,x,firecrawl,octen,parallel
+# 下面是"推荐组合"：去掉了实测召回很差的 bing、juejin、startpage；
+# 另外去掉了常被反爬拦截的 duckduckgo 和单次 30–80 秒的 apify。
+ALLOWED_SEARCH_ENGINES=exa,serper,csdn,sogou,weixin,dblp,cnki,deepseek,ieee,x,firecrawl,octen,parallel
 
 # （可选）浏览器 Cookie，用于抓取需登录的页面（如知乎）
 # 格式与 HTTP 的 Cookie 请求头相同：
