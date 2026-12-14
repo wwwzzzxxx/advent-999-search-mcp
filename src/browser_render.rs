@@ -398,7 +398,7 @@ fn render_blocking(
     let mut id = 3;
     while Instant::now() < deadline {
         let result = ws.call("Runtime.evaluate", serde_json::json!({
-            "expression": r#"(() => { const text = document.body ? document.body.innerText : ''; const nav = performance.getEntriesByType('navigation')[0]; return {url: location.href, ready: document.readyState, status: nav ? nav.responseStatus : 0, length: text.length, loading: /(?:^|[\r\n])\s*(?:loading(?:\.\.\.|…)?|加载中(?:\.\.\.|…)?|正在加载(?:\.\.\.|…)?)\s*(?:[\r\n]|$)/i.test(text)}; })()"#,
+            "expression": r#"(() => { const text = document.body ? document.body.innerText : ''; const nav = performance.getEntriesByType('navigation')[0]; return {url: location.href, ready: document.readyState, status: nav ? nav.responseStatus : 0, length: text.length, loading: (text.length < 2000 && (/^\s*loading .{0,120}please wait/i.test(text) || (/读取中[\s\S]*读取中/.test(text) && /正在读取|正在核对/.test(text)))) || (location.hostname === 'developer.huawei.com' && ((location.pathname.includes('/doc/') && !document.querySelector('#document-text, #mark.idpContent')?.innerText.trim()) || (document.querySelector('.cmsPageContent')?.innerText.trim().length < 100))) || /(?:^|[\r\n])\s*(?:loading(?:\.\.\.|…)?|加载中(?:\.\.\.|…)?|正在加载(?:\.\.\.|…)?)\s*(?:[\r\n]|$)/i.test(text)}; })()"#,
             "returnByValue": true
         }), id);
         id += 1;

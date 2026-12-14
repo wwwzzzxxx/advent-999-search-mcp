@@ -15,6 +15,7 @@ hardcoded.
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import threading
@@ -69,6 +70,26 @@ def call(binary, env, url):
         proc.kill()
 
 
+def check_content(case, result):
+    text = result.get("content") or ""
+    if case.get("kind") == "error":
+        return [] if result.get("error") else ["expected an error"]
+    problems = []
+    if result.get("error"):
+        problems.append("error: " + result["error"][:120])
+    if len(text) < case.get("minChars", 0):
+        problems.append(f"{len(text)} chars, need {case['minChars']}")
+    for field, terms in (("content", "must"), ("title", "titleMust")):
+        missing = [s for s in case.get(terms, []) if s not in (result.get(field) or "")]
+        if missing:
+            problems.append(f"missing in {field}: {missing}")
+    if case.get("versionParts"):
+        parts = case["versionParts"]
+        if not any(v.count('.') + 1 == parts for v in re.findall(r"(?<![\d.])\d+(?:\.\d+)+(?![\d.])", text)):
+            problems.append(f"missing {parts}-part version")
+    return problems
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else DEFAULT_BIN
     env = os.environ.copy()
@@ -95,23 +116,11 @@ def main():
                 done += 1
 
                 result = call(binary, env, case["url"])
-                err = result.get("error")
                 content = result.get("content") or ""
                 chars = len(content)
                 kind = case.get("kind", "content")
 
-                problems = []
-                if kind == "error":
-                    if not err:
-                        problems.append(f"expected an error, got {chars} chars")
-                else:
-                    if err:
-                        problems.append(f"error: {err[:120]}")
-                    if chars < case.get("minChars", 0):
-                        problems.append(f"{chars} chars, need {case['minChars']}")
-                    missing = [m for m in case.get("must", []) if m not in content]
-                    if missing:
-                        problems.append(f"missing {missing}")
+                problems = check_content(case, result)
 
                 if problems:
                     failures.append(case["id"])

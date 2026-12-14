@@ -352,7 +352,7 @@ fn list_tools(config: &Config) -> Vec<Value> {
 
     let fetch_tool = serde_json::json!({
         "name": "get_page",
-        "description": "Fetch the content of a web page and extract its readable text. Zhihu requires a logged-in session in the cookie store (d_c0 + z_c0; import it once with import_cookies); question pages are expanded with their top answers. One call can fetch several URLs: pass `urls` (up to 10) instead of `url`; each URL comes back as its own object, a failing URL does not abort the others, and the default maxLength is split into a total budget of ~60k characters so a batch cannot blow up the context. Supports: Chinese websites (Zhihu, CSDN, Juejin, Bilibili), WeChat articles (mp.weixin.qq.com URLs or weixin.sogou.com/link?url=... redirects from web search), and arXiv papers — pass a paper ID directly (2401.12345, arXiv:2401.12345, math/0501001, or an arxiv.org/abs/... URL) to get the paper's HTML content (official arxiv.org/html conversion, falling back to ar5iv for older papers). Bilibili video URLs (bilibili.com/video/BVxxx, optional ?p=N for multi-part videos) return the subtitle track as SRT — requires stored SESSDATA cookies, since Bilibili only serves the subtitle list to logged-in users. YouTube video URLs (youtube.com/watch?v=ID, /shorts/ID, /live/ID, /embed/ID, youtu.be/ID) return the caption track as SRT — anonymous, no login needed (needs proxy egress outside mainland). For academic papers: search first with web (engines: dblp, cnki, ieee, exa), then use this tool to read the full text. To read long content in chunks, pass startChar/endChar (0-based character offsets, applied per URL; the response includes totalLength so you can continue with startChar=endChar of the previous call). To avoid reading the full text, pass find (a literal substring): the server searches the fetched text and returns only the matching contexts — much cheaper than pulling the whole page and scanning it yourself. In find mode startChar/endChar/maxLength are ignored; the response carries matches (merged context windows, each with the hits inside) plus totalMatches instead of content. The response includes statusCode — non-200 (e.g. 404) means the target returned an error page. XML (RSS/Atom/sitemap) and text/plain (markdown/robots.txt) are returned verbatim without HTML extraction. Uses proxy if configured. Returns the page title and extracted content as markdown. Hyperlinks are stripped to their visible text by default; pass includeLinks:true to keep [text](url). X/Twitter links get a special rule: with x.com login cookies in the store, x.com/<user> returns the profile plus recent posts, and x.com/<user>/status/<id> returns the post plus its replies (rendered through twscrape); without a login it falls back to the public SSR page, where /search is an empty login wall.",
+        "description": "Fetch the content of a web page and extract its readable text. PDFs: localPath points to the downloaded original on the MCP host; when textExtracted is false read that file or use OCR. Zhihu requires a logged-in session in the cookie store (d_c0 + z_c0; import it once with import_cookies); question pages are expanded with their top answers. One call can fetch several URLs: pass `urls` (up to 10) instead of `url`; each URL comes back as its own object, a failing URL does not abort the others, and the default maxLength is split into a total budget of ~60k characters so a batch cannot blow up the context. Supports: Chinese websites (Zhihu, CSDN, Juejin, Bilibili), WeChat articles (mp.weixin.qq.com URLs or weixin.sogou.com/link?url=... redirects from web search), and arXiv papers — pass a paper ID directly (2401.12345, arXiv:2401.12345, math/0501001, or an arxiv.org/abs/... URL) to get the paper's HTML content (official arxiv.org/html conversion, falling back to ar5iv for older papers). Bilibili video URLs (bilibili.com/video/BVxxx, optional ?p=N for multi-part videos) return the subtitle track as SRT — requires stored SESSDATA cookies, since Bilibili only serves the subtitle list to logged-in users. YouTube video URLs (youtube.com/watch?v=ID, /shorts/ID, /live/ID, /embed/ID, youtu.be/ID) return the caption track as SRT — anonymous, no login needed (needs proxy egress outside mainland). For academic papers: search first with web (engines: dblp, cnki, ieee, exa), then use this tool to read the full text. To read long content in chunks, pass startChar/endChar (0-based character offsets, applied per URL; the response includes totalLength so you can continue with startChar=endChar of the previous call). To avoid reading the full text, pass find (a literal substring): the server searches the fetched text and returns only the matching contexts — much cheaper than pulling the whole page and scanning it yourself. In find mode startChar/endChar/maxLength are ignored; the response carries matches (merged context windows, each with the hits inside) plus totalMatches instead of content. The response includes statusCode — non-200 (e.g. 404) means the target returned an error page. XML (RSS/Atom/sitemap) and text/plain (markdown/robots.txt) are returned verbatim without HTML extraction. Uses proxy if configured. Returns the page title and extracted content as markdown. Hyperlinks are stripped to their visible text by default; pass includeLinks:true to keep [text](url). X/Twitter links get a special rule: with x.com login cookies in the store, x.com/<user> returns the profile plus recent posts, and x.com/<user>/status/<id> returns the post plus its replies (rendered through twscrape); without a login it falls back to the public SSR page, where /search is an empty login wall.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1851,7 +1851,7 @@ async fn fetch_page_cached(
         outcome = fetch::fetch_url(url, config).await;
     }
     let result = outcome?;
-    if (200..300).contains(&result.status_code) && !result.content.is_empty() {
+    if (200..300).contains(&result.status_code) && (!result.content.is_empty() || result.pdf.is_some()) {
         if let Some(identity) = identity {
             if page_cache::identity(config) == Some(identity) {
                 page_cache::insert(url, identity, result.clone());
@@ -1929,15 +1929,39 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
         Ok(result) => result,
         Err(e) => {
             eprintln!("❌ Fetch failed for {}: {}", url, e);
-            log("", false, None, Some(&e.to_string()), 0, 0, false, "");
-            return serde_json::json!({
-                "url": url,
-                "error": e.to_string()
-            });
+            let status = match &e {
+                fetch::FetchError::HttpStatus(code, _) => Some(*code),
+                _ => None,
+            };
+            log("", false, status, Some(&e.to_string()), 0, 0, false, "");
+            let mut failure = serde_json::json!({"url": url, "error": e.to_string()});
+            if let Some(code) = status { failure["statusCode"] = serde_json::json!(code); }
+            return failure;
         }
     };
 
     let via = if cached { "memory-cache" } else { result.via.as_str() };
+    let extracted = !result.content.is_empty();
+    let attach_source = |response: &mut Value| {
+        response["via"] = serde_json::json!(result.via);
+        if let Some(doc) = &result.pdf {
+            response["localPath"] = serde_json::json!(doc.path);
+            response["pageCount"] = serde_json::json!(doc.pages);
+            response["textExtracted"] = serde_json::json!(extracted);
+            response["format"] = serde_json::json!("markdown");
+        }
+    };
+    if result.pdf.is_some() && result.content.is_empty() {
+        log(&result.site_name, true, Some(result.status_code), None, 0, 0, false, via);
+        let mut response = serde_json::json!({
+            "url":result.url, "title":result.title, "contentType":result.content_type,
+            "statusCode":result.status_code, "textExtracted":false,
+            "hint":"PDF downloaded. No text extracted. Read the original at localPath on the MCP host or use OCR."
+        });
+        attach_source(&mut response);
+        response["format"] = serde_json::json!("pdf");
+        return response;
+    }
     let mut full = fetch::apply_link_policy(result.content, &result.content_type, keep_links);
     let python = args["python"].as_str();
     if let Some(code) = python {
@@ -2071,6 +2095,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
             truncated,
             via,
         );
+        attach_source(&mut response);
         return response;
     }
 
@@ -2131,6 +2156,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
             false,
             via,
         );
+        attach_source(&mut response);
         return response;
     }
 
@@ -2194,6 +2220,7 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
         "totalLength": total,
         "truncated": truncated,
     });
+    attach_source(&mut response);
     if let Some(err) = http_error {
         response["ok"] = serde_json::json!(false);
         response["error"] = serde_json::json!(err);

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "captured": "2026-11-04",
-  "about": "Real pages for get_page regression. Every URL and every 'must' string was verified on the capture date. Keep the list small and diverse rather than long: one case per failure mode.",
+  "about": "Real pages for get_page regression. Original cases use the top-level capture date. Newer cases carry individual capture dates. Keep the list small and diverse rather than long: one case per failure mode.",
   "polite": {
     "minHostGapSeconds": 2.0,
     "note": "The runner is strictly sequential and round-robins across hosts; do not raise per-host frequency. weixin.sogou.com is intentionally absent: hitting it triggers an IP-level captcha."
@@ -91,9 +91,10 @@
       "id": "sogou-download-image-heavy",
       "kind": "content",
       "url": "https://pinyin.sogou.com/windows/",
-      "must": ["16.10.0.5858"],
+      "must": ["更新日期", "立即下载"],
+      "versionParts": 4,
       "minChars": 100,
-      "note": "Image-heavy landing page; only the version string is real text."
+      "note": "Live build numbers change. The 2026-11 snapshot still pins 16.10.0.5858 in the Rust fixture test."
     },
     {
       "id": "steam-faq-data-payload",
@@ -219,9 +220,10 @@
       "id": "cjk-wiki",
       "kind": "content",
       "url": "https://www.mcmod.cn/class/11584.html",
-      "must": ["MC百科"],
+      "must": ["/playerGroup", "假人"],
+      "titleMust": ["MC百科"],
       "minChars": 2000,
-      "note": "Chinese wiki with heavy nav."
+      "note": "Check the site in the title and the mod in the article without relying on the footer copyright."
     },
     {
       "id": "archive-only-host",
@@ -238,6 +240,173 @@
       "must": [],
       "minChars": 0,
       "note": "A 404 must fail loudly, never be replaced by an archive copy."
+    },
+    {
+      "id": "article-not-related-cards",
+      "kind": "content",
+      "url": "https://9to5google.com/2026/11/30/google-antigravity-terms-account-bans/",
+      "must": [
+        "Antigravity",
+        "Following a viral case"
+      ],
+      "minChars": 2200,
+      "note": "The previous extraction returned only sidebar headlines.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "post-outside-sidebar",
+      "kind": "content",
+      "url": "https://www.powerfulai.tools/blog/minimax-m4-vs-minimax-m3-2026",
+      "must": [
+        "MiniMax M4 vs",
+        "M3",
+        "long-context"
+      ],
+      "minChars": 2400,
+      "titleMust": ["MiniMax M4", "M3"],
+      "note": "A related-post block precedes the body. The page title sometimes omits the repeated brand before M3.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "pricing-table-columns",
+      "kind": "content",
+      "url": "https://docs.mistral.ai/inference/pricing",
+      "must": [
+        "Pricing",
+        "| Model | Input |",
+        "| --- | --- |"
+      ],
+      "minChars": 1400,
+      "note": "Multiline cells should keep one logical row.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "preformatted-readme",
+      "kind": "content",
+      "url": "https://github.com/Gentleman-Programming/engram/blob/main/README.md",
+      "must": [
+        "Engram",
+        "\n    ↓ MCP stdio\n"
+      ],
+      "minChars": 4000,
+      "note": "A nested pre/code diagram needs its original indentation.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "mathml-and-figures",
+      "kind": "content",
+      "url": "https://arxiv.org/html/2603.01697",
+      "must": [
+        "DynaMoE",
+        "\\mathbf",
+        "$$\n",
+        "| --- |"
+      ],
+      "minChars": 30000,
+      "note": "Equations and tables are part of the paper.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "hydrated-article-not-cards",
+      "kind": "content",
+      "url": "https://www.stepfun.com/step-5/",
+      "must": [
+        "今天，我们正式发布 Step 5",
+        "Token"
+      ],
+      "minChars": 3000,
+      "note": "The product article contains shorter example cards.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "legacy-benchmark-tables",
+      "kind": "content",
+      "url": "https://peazip.github.io/peazip-compression-benchmark.html",
+      "must": [
+        "Compression benchmark",
+        "Benchmark settings",
+        "Compression ratio results"
+      ],
+      "minChars": 4500,
+      "note": "A paragraph-only fallback drops the benchmark.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "support-page-headings",
+      "kind": "content",
+      "url": "https://cn.bandisoft.com/bandizip/help/parallel-extraction/",
+      "must": [
+        "并行解压",
+        "测试环境",
+        "限制条件",
+        "| mp3.zip | 6 | 42 | 36 | 32 |"
+      ],
+      "minChars": 700,
+      "note": "Short fragments omit benchmark sections.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "api-code-blocks",
+      "kind": "content",
+      "url": "https://mimo.mi.com/docs/zh-CN/api/audio/tts-post",
+      "must": [
+        "语音合成",
+        "/v1/chat/completions",
+        "```json\n"
+      ],
+      "minChars": 3000,
+      "note": "Keep code languages, paragraphs and API examples.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "rendered-comparison-table",
+      "kind": "content",
+      "url": "https://developer.huawei.com/consumer/cn/doc/service/differences-in-arrangement-modes-0000002471344117",
+      "must": [
+        "云A2A",
+        "端A2A",
+        "| --- |"
+      ],
+      "minChars": 1200,
+      "note": "Rendered documentation has a multi-column comparison.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "official-markdown-alternate",
+      "kind": "content",
+      "url": "https://developer.huawei.com/consumer/cn/doc/doccenter-celia/agent2agent-inapp-0000002735604994",
+      "must": [
+        "AgentExtensionAbility",
+        "应用内Agent开发接入"
+      ],
+      "minChars": 2500,
+      "note": "Prefer the advertised Markdown over the JS shell.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "mcp-docs-alternate",
+      "kind": "content",
+      "url": "https://opencode.ai/docs/mcp-servers/",
+      "must": [
+        "MCP servers",
+        "opencode mcp add"
+      ],
+      "minChars": 2500,
+      "note": "Read the alternate Markdown including setup commands.",
+      "captured": "2026-12-13"
+    },
+    {
+      "id": "short-story-large-shell",
+      "kind": "content",
+      "url": "https://news.qq.com/rain/a/20261204A09H9H00",
+      "must": [
+        "L1haNg",
+        "对阵中国战队Nas",
+        "EPL S25"
+      ],
+      "minChars": 170,
+      "note": "Large script payload surrounding two short paragraphs, both required.",
+      "captured": "2026-12-13"
     }
   ]
 }

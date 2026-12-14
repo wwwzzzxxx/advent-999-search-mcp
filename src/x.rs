@@ -437,6 +437,7 @@ pub async fn fetch_page(raw: &str, config: &Config) -> Option<Result<FetchResult
             tweets.truncate(10);
             let (title, content) = render_profile(&user, &tweets);
             Some(Ok(FetchResult {
+                pdf: None,
                 url: raw.to_string(),
                 title,
                 content_type: "text/markdown".to_string(),
@@ -469,6 +470,7 @@ pub async fn fetch_page(raw: &str, config: &Config) -> Option<Result<FetchResult
             replies.truncate(10);
             let (title, content) = render_status(&tweet, &replies);
             Some(Ok(FetchResult {
+                pdf: None,
                 url: raw.to_string(),
                 title,
                 content_type: "text/markdown".to_string(),

@@ -166,6 +166,7 @@ impl Config {
         let mut search_api_keys = std::collections::HashMap::new();
         for (engine, var) in [
             ("firecrawl", "FIRECRAWL_API_KEY"),
+            ("hf", "HF_TOKEN"),
             ("octen", "OCTEN_API_KEY"),
             ("parallel", "PARALLEL_API_KEY"),
             ("serper", "SERPER_API_KEY"),

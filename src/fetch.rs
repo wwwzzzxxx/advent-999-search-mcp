@@ -1,3 +1,18 @@
+#[path = "discourse.rs"]
+mod discourse;
+#[path = "document_selection.rs"]
+mod document_selection;
+#[path = "html_blocks.rs"]
+mod html_blocks;
+#[path = "page_source.rs"]
+mod page_source;
+use page_source::{terminal_error, pdf_url, process_body};
+#[path = "pdf.rs"]
+mod pdf;
+#[path = "huggingface.rs"]
+mod huggingface;
+#[path = "huawei.rs"]
+mod huawei;
 use crate::config::Config;
 use scraper::{Html, Selector, ElementRef, Node};
 use std::time::Duration;
@@ -8,7 +23,7 @@ const SKIP_TAGS: &[&str] = &["script", "style", "noscript", "template", "svg", "
 
 /// Tags that represent non-content boilerplate — their children are skipped.
 const NON_CONTENT_TAGS: &[&str] = &["nav", "footer", "header", "aside",
-    "form", "figure", "figcaption", "dialog", "menu", "menuitem"];
+    "form", "dialog", "menu", "menuitem"];
 
 /// Void (self-closing) elements that shouldn't trigger block-level newlines.
 const VOID_ELEMENTS: &[&str] = &["br", "hr", "img", "input", "area", "base",
@@ -17,7 +32,7 @@ const VOID_ELEMENTS: &[&str] = &["br", "hr", "img", "input", "area", "base",
 /// Block-level elements — we add a leading newline before them to separate content.
 const BLOCK_TAGS: &[&str] = &["div", "p", "h1", "h2", "h3", "h4", "h5", "h6",
     "ul", "ol", "li", "blockquote", "pre", "table", "section", "article", "details", "summary",
-    "tr", "hr", "main", "fieldset"];
+    "tr", "hr", "main", "fieldset", "figure", "figcaption"];
 
 /// Check if a tag name is in a static list.
 fn tag_in_list(tag: &str, list: &[&str]) -> bool {
@@ -51,14 +66,27 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
             let t = &text.text;
             // Collapse whitespace (HTML rendering rule)
             let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            if t.starts_with(char::is_whitespace) && !buf.is_empty() && !buf.ends_with(char::is_whitespace) {
+                buf.push(' ');
+            }
             if !collapsed.is_empty() {
                 buf.push_str(&collapsed);
+                if t.ends_with(char::is_whitespace) { buf.push(' '); }
             }
         }
         Node::Element(elem) => {
             let tag = &*elem.name.local;
             let tag_lower = tag.to_lowercase();
 
+            if document_selection::hidden(elem) { return; }
+            // MathML often duplicates the expression in three encodings.
+            if tag == "math" {
+                if let Some(el) = ElementRef::wrap(*node) { html_blocks::math(el, buf); }
+                return;
+            }
+            if html_blocks::sidebar(ElementRef::wrap(*node).unwrap()) {
+                return;
+            }
             // ── silent tags: skip entirely ──
             if tag_in_list(&tag_lower, SKIP_TAGS) {
                 return;
@@ -66,9 +94,24 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
 
             // ── non-content tags: skip their children ──
             if tag_in_list(&tag_lower, NON_CONTENT_TAGS) {
+                // A page header is chrome, but an article header can contain
+                // the only copy of its title.
+                if tag == "header" && node.ancestors().filter_map(ElementRef::wrap)
+                    .any(|a| matches!(a.value().name(), "main" | "article")) {
+                    if let Some(h1) = ElementRef::wrap(*node).unwrap()
+                        .select(&Selector::parse("h1").unwrap()).next() {
+                        append_node_markdown(&h1, buf);
+                    }
+                }
                 return;
             }
 
+            if let Some(markdown) = html_blocks::markdown_source(ElementRef::wrap(*node).unwrap()) {
+                buf.push('\n');
+                buf.push_str(&markdown);
+                buf.push('\n');
+                return;
+            }
             // ── block newline: insert leading newline for block-level elements ──
             let is_block = tag_in_list(&tag_lower, BLOCK_TAGS);
 
@@ -84,13 +127,7 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     let level = tag_lower[1..].parse::<usize>().unwrap_or(1);
                     let prefix = "#".repeat(level);
-                    let start = buf.len();
-                    for child in node.children() {
-                        append_node_markdown(&child, buf);
-                    }
-                    // Extract heading text and prepend marks
-                    let heading = buf[start..].trim().to_string();
-                    buf.truncate(start);
+                    let heading = element_to_markdown(&ElementRef::wrap(*node).unwrap());
                     buf.push_str(&prefix);
                     buf.push(' ');
                     buf.push_str(&heading);
@@ -99,13 +136,8 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
                 // ── links ──
                 "a" => {
                     let href = elem.attr("href").unwrap_or("");
-                    let start = buf.len();
-                    for child in node.children() {
-                        append_node_markdown(&child, buf);
-                    }
-                    let link_text = buf[start..].trim().to_string();
-                    buf.truncate(start);
-                    if !href.is_empty() && !link_text.is_empty() {
+                    let link_text = element_to_markdown(&ElementRef::wrap(*node).unwrap());
+                    if !href.is_empty() && !link_text.is_empty() && !link_text.contains("\n\n") {
                         // Resolve relative URLs — simple prefix check
                         let full_href = if href.starts_with('/') && !href.starts_with("//") {
                             format!("{}", href) // kept as-is; caller can resolve
@@ -127,7 +159,7 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
                         .or_else(|| elem.attr("data-src"))
                         .unwrap_or("");
                     let alt = elem.attr("alt").unwrap_or("");
-                    if !src.is_empty() {
+                    if !src.is_empty() && !src.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
                         buf.push_str("![");
                         buf.push_str(alt);
                         buf.push_str("](");
@@ -147,64 +179,36 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
                 }
                 // ── pre / code ──
                 "pre" => {
-                    let start = buf.len();
-                    for child in node.children() {
-                        append_node_markdown(&child, buf);
-                    }
-                    let code_text = buf[start..].trim().to_string();
-                    buf.truncate(start);
-                    if !code_text.is_empty() {
-                        buf.push_str("\n```\n");
-                        buf.push_str(&code_text);
-                        buf.push_str("\n```\n");
-                    }
+                    if let Some(el) = ElementRef::wrap(*node) { html_blocks::pre(el, buf); }
                 }
                 "code" => {
                     // Inline code — wrapped in backticks
-                    let start = buf.len();
-                    for child in node.children() {
-                        append_node_markdown(&child, buf);
-                    }
-                    let inner = buf[start..].trim().to_string();
-                    buf.truncate(start);
+                    let inner = element_to_markdown(&ElementRef::wrap(*node).unwrap());
                     if !inner.is_empty() {
                         buf.push('`');
                         buf.push_str(&inner);
                         buf.push('`');
                     }
                 }
-                // ── strong / bold ──
-                "strong" | "b" => {
-                    buf.push_str("**");
-                    for child in node.children() {
-                        append_node_markdown(&child, buf);
+                // Empty icon elements should not produce orphan * or **.
+                "strong" | "b" | "em" | "i" => {
+                    let inner = element_to_markdown(&ElementRef::wrap(*node).unwrap());
+                    if !inner.is_empty() {
+                        let marks = if matches!(tag, "strong" | "b") { "**" } else { "*" };
+                        buf.push_str(marks);
+                        buf.push_str(&inner);
+                        buf.push_str(marks);
                     }
-                    trim_buf_end(buf);
-                    buf.push_str("**");
                 }
-                // ── emphasis / italic ──
-                "em" | "i" => {
-                    buf.push('*');
-                    for child in node.children() {
-                        append_node_markdown(&child, buf);
-                    }
-                    trim_buf_end(buf);
-                    buf.push('*');
-                }
-                // ── lists ──
                 "li" => {
-                    // Determine if parent is <ol> or <ul>
-                    let is_ordered = node.parent()
-                        .and_then(|p| p.value().as_element())
-                        .map(|e| e.name.local.as_ref() == "ol")
-                        .unwrap_or(false);
-                    let bullet = if is_ordered { "1. " } else { "- " };
-                    buf.push_str(bullet);
-                    for child in node.children() {
-                        append_node_markdown(&child, buf);
+                    let ordered = node.parent().and_then(|p| p.value().as_element())
+                        .is_some_and(|e| e.name() == "ol");
+                    let item = element_to_markdown(&ElementRef::wrap(*node).unwrap());
+                    if !item.is_empty() {
+                        buf.push_str(if ordered { "1. " } else { "- " });
+                        buf.push_str(&item);
+                        buf.push('\n');
                     }
-                    trim_buf_end(buf);
-                    buf.push('\n');
                 }
                 "ul" | "ol" => {
                     for child in node.children() {
@@ -232,18 +236,7 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
                 }
                 // ── table (simple) ──
                 "table" => {
-                    // Collect all text in a simple pipe-separated format
-                    let start = buf.len();
-                    for child in node.children() {
-                        append_node_markdown(&child, buf);
-                    }
-                    let table_text = buf[start..].trim().to_string();
-                    buf.truncate(start);
-                    if !table_text.is_empty() {
-                        buf.push_str("\n[table]\n");
-                        buf.push_str(&table_text);
-                        buf.push_str("\n[/table]\n");
-                    }
+                    if let Some(el) = ElementRef::wrap(*node) { html_blocks::table(el, buf); }
                 }
                 "tr" => {
                     buf.push('|');
@@ -268,7 +261,7 @@ fn append_node_markdown(node: &ego_tree::NodeRef<'_, Node>, buf: &mut String) {
                     trim_buf_end(buf);
                     buf.push_str("\n\n");
                 }
-                "div" | "section" | "article" | "main" | "header" | "footer" | "aside" | "nav" => {
+                "figure" | "figcaption" | "div" | "section" | "article" | "main" | "header" | "footer" | "aside" | "nav" => {
                     // These are treated as structural containers; they already
                     // trigger a block newline above. Recurse children.
                     for child in node.children() {
@@ -314,6 +307,7 @@ const BLOCKED_DOMAINS: &[&str] = &[
 /// Result of a fetch operation
 #[derive(Clone)]
 pub struct FetchResult {
+    pub pdf: Option<pdf::Document>,
     pub url: String,
     pub title: String,
     pub content: String,
@@ -332,7 +326,7 @@ pub struct FetchResult {
 /// 1. Domain-specific: Discourse API, CSDN direct, Zhihu signed API.
 /// 2. Try direct HTTP with the existing egress / fingerprint ladder.
 /// 3. For an unreadable page, try a local headless browser.
-/// 4. Use Firecrawl only if the local paths fail; PDFs go straight to it.
+/// 4. Use Firecrawl only if the local paths fail; downloaded PDFs stay local.
 pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchError> {
     // ── arXiv paper ID / abs URL → official HTML version ──
     // Must run BEFORE URL parsing: a bare ID like "2401.12345" is not a
@@ -365,9 +359,20 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
         }
     }
 
-    // ── Discourse forum (e.g. linux.do) → API-first ──
-    let is_discourse = host.contains("linux.do");
-    if is_discourse {
+    // GitHub blob URLs are HTML viewers, even for PDFs.
+    if host == "github.com" && parsed.scheme() == "https" && parsed.path().ends_with(".pdf") {
+        let parts: Vec<_> = parsed.path().trim_start_matches('/').split('/').collect();
+        if parts.len() >= 5 && parts[2] == "blob" && parsed.query().is_none() {
+            let raw = format!("https://raw.githubusercontent.com/{}/{}/{}", parts[0], parts[1], parts[3..].join("/"));
+            let mut page = fetch_direct_browser_reader(&raw, config).await?;
+            page.url = url.into();
+            return Ok(page);
+        }
+    }
+    if huggingface::hub(&parsed) {
+        if let Some(result) = huggingface::fetch(&parsed, config).await { return result; }
+    }
+    if (host == "linux.do" || host.ends_with(".linux.do")) && discourse::api_path(parsed.path()).is_some() {
         match fetch_discourse(url, host, config).await {
             Ok(r) => return Ok(r),
             Err(_) => {
@@ -492,7 +497,7 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
         // that cannot be read: an archived copy is still the document the user
         // asked for. Deliberately *not* done for 404/410 (the page is gone, a
         // stale copy would be misleading).
-        if should_try_archive(url, err) {
+        if should_try_archive(url, err) && remote_allowed(url, config) {
             if let Some(mut archived) = fetch_archive_copy(url, config).await {
                 archived.content.insert_str(
                     0,
@@ -506,16 +511,20 @@ pub async fn fetch_url(url: &str, config: &Config) -> Result<FetchResult, FetchE
     outcome
 }
 
-/// Ordinary pages always try local extraction first. A browser cannot extract
-/// a PDF, so that case still goes directly to the PDF-capable remote reader.
+/// A valid PDF is already handled in process_body. Avoid rendering the
+/// browser's PDF viewer when only the original download failed.
 async fn fetch_direct_browser_reader(url: &str, config: &Config) -> Result<FetchResult, FetchError> {
     let direct_error = match fetch_direct(url, config).await {
         Ok(result) => return Ok(result),
         Err(error) => error,
     };
-    if !matches!(direct_error, FetchError::PdfDetected(_) | FetchError::InvalidUrl(_) | FetchError::Config(_)) {
+    if terminal_error(&direct_error) {
+        return Err(direct_error);
+    }
+    if !matches!(direct_error, FetchError::PdfDetected(_)) && !pdf_url(url) {
         match fetch_via_local_browser(url, config).await {
             Ok(result) => return Ok(result),
+            Err(error) if terminal_error(&error) => return Err(error),
             Err(error) => eprintln!("⚠️ Local browser could not extract the page: {}", error),
         }
     }
@@ -604,7 +613,7 @@ fn should_try_archive(url: &str, err: &FetchError) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .unwrap_or_default();
-    if host.is_empty() || host.contains("web.archive.org") {
+    if terminal_error(err) || pdf_url(url) || host.is_empty() || host.contains("web.archive.org") {
         return false;
     }
     !matches!(
@@ -630,6 +639,7 @@ async fn fetch_archive_copy(url: &str, config: &Config) -> Option<FetchResult> {
             Ok(r) => r,
             Err(_) => fetch_via_reader(&archived_url, config).await.ok()?,
         };
+        if result.status_code >= 400 { return None; }
         if is_useless_capture(&result.content) {
             match wayback_redirect_target(&result.content) {
                 Some(next) if next != target => {
@@ -652,6 +662,8 @@ fn is_useless_capture(content: &str) -> bool {
     (content.contains("Got an HTTP 30") && content.contains("response at crawl time"))
         || content.contains("This page is not available in the Wayback Machine")
         || content.contains("The Wayback Machine has not archived that URL")
+        || (content.contains("About this capture") && content.contains("TIMESTAMPS")
+            && content.split("The Wayback Machine - ").last().unwrap_or("").chars().count() < 250)
 }
 
 /// The URL a redirect-only capture points at, when it names one.
@@ -914,6 +926,7 @@ async fn fetch_arxiv_page(
     let content = post_process_content(&content, domain);
 
     Ok(FetchResult {
+        pdf: None,
         url: final_url,
         title,
         content,
@@ -947,10 +960,10 @@ fn extract_arxiv_content(html: &str) -> String {
 ///
 /// Checks the Content-Type header and the `%PDF-` magic bytes. Binary
 /// documents must not be fed through the HTML pipeline — callers should
-/// fall back to a PDF-capable reader (Firecrawl converts PDFs to markdown).
+/// handle PDF bytes locally before invoking the HTML extractor.
 fn is_pdf_response(content_type: &str, bytes: &[u8]) -> bool {
     let ct = content_type.to_lowercase();
-    if ct.contains("application/pdf") || ct.contains("application/octet-stream") {
+    if ct.contains("application/pdf") {
         return true;
     }
     // Magic bytes check: %PDF- at the start (allow BOM / leading whitespace)
@@ -974,7 +987,7 @@ fn is_xml_content_type(content_type: &str) -> bool {
 /// True for raw text content types (text/plain). Returned verbatim to keep
 /// line structure and markdown link definitions intact.
 fn is_plain_text_type(content_type: &str) -> bool {
-    content_type.to_lowercase().starts_with("text/plain")
+    matches!(content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(), "text/plain" | "text/markdown" | "application/json")
 }
 
 /// Strip CDATA wrappers from XML titles (e.g. `<![CDATA[BBC Chinese]]>`).
@@ -989,7 +1002,7 @@ fn clean_cdata(s: &str) -> String {
 
 // ─── Discourse API Fetcher ───
 //
-// Discourse (e.g. linux.do) exposes a full JSON API — no JS, no anti-bot, no cookies needed.
+// Discourse's JSON endpoint may be unavailable even if the HTML includes the topic.
 // - Topic: https://{host}/t/{slug}/{id}.json or /t/{id}.json
 // - Homepage: https://{host}/latest.json
 
@@ -999,7 +1012,8 @@ async fn fetch_discourse(url: &str, host: &str, config: &Config) -> Result<Fetch
     let site_name = detect_site(host);
 
     // Build the API URL
-    let api_url = build_discourse_api_url(&parsed, host);
+    let api_path = discourse::api_path(parsed.path()).ok_or(FetchError::EmptyContent)?;
+    let api_url = format!("https://{host}{api_path}");
 
     let client = config.build_reqwest_client()
         .map_err(|e| FetchError::Config(e.to_string()))?;
@@ -1025,21 +1039,9 @@ async fn fetch_discourse(url: &str, host: &str, config: &Config) -> Result<Fetch
     let json: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| FetchError::Parse(format!("Discourse API JSON: {}", e)))?;
 
-    if let Some(title) = json.get("title").and_then(|v| v.as_str()) {
-        // Single topic — extract posts as markdown
-        let md = discourse_topic_to_markdown(&json);
-        let content = if md.trim().len() >= MIN_CONTENT_LEN { md } else {
-            return Err(FetchError::EmptyContent);
-        };
-        Ok(FetchResult {
-            url: url.to_string(),
-            title: title.to_string(),
-            content,
-            content_type: "text/markdown".into(),
-            site_name,
-            status_code: 200,
-            via: "discourse-api".into(),
-        })
+    if let Some(id) = discourse::topic_id(parsed.path()) {
+        discourse::topic_result(url, &site_name, id, &json, "discourse-api")
+            .ok_or(FetchError::EmptyContent)
     } else {
         // Topic list (homepage / latest / category)
         let md = discourse_topic_list_to_markdown(&json);
@@ -1047,6 +1049,7 @@ async fn fetch_discourse(url: &str, host: &str, config: &Config) -> Result<Fetch
             return Err(FetchError::EmptyContent);
         };
         Ok(FetchResult {
+            pdf: None,
             url: url.to_string(),
             title: format!("{} - Latest", site_name),
             content,
@@ -1056,57 +1059,6 @@ async fn fetch_discourse(url: &str, host: &str, config: &Config) -> Result<Fetch
             via: "discourse-api".into(),
         })
     }
-}
-
-/// Build the correct Discourse JSON API URL from the page URL.
-fn build_discourse_api_url(parsed: &url::Url, host: &str) -> String {
-    let path = parsed.path().trim_end_matches('/');
-
-    // Extract topic ID from path patterns:
-    //   /t/topic/847468  or  /t/slug/847468
-    //   /t/847468
-    if path.contains("/t/") {
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        // Find the numeric topic ID — it's the last segment that is a number
-        for seg in segments.iter().rev() {
-            if seg.chars().all(|c| c.is_ascii_digit()) {
-                return format!("https://{}/t/{}.json", host, seg);
-            }
-        }
-    }
-
-    // Fallback: latest.json
-    format!("https://{}/latest.json", host)
-}
-
-/// Convert a single Discourse topic JSON into markdown.
-fn discourse_topic_to_markdown(json: &serde_json::Value) -> String {
-    let title = json.get("title").and_then(|v| v.as_str()).unwrap_or("");
-    let mut md = format!("# {}\n\n", title);
-
-    if let Some(posts) = json.get("post_stream").and_then(|v| v.get("posts")).and_then(|v| v.as_array()) {
-        for post in posts.iter().take(20) { // limit: first 20 posts
-            let username = post.get("username").and_then(|v| v.as_str()).unwrap_or("");
-            let name = post.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let display_name = if !name.is_empty() && name != username {
-                format!("{} (@{})", name, username)
-            } else {
-                format!("@{}", username)
-            };
-
-            let created = post.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
-            let created_short = &created[..created.len().min(10)]; // YYYY-MM-DD
-
-            let cooked = post.get("cooked").and_then(|v| v.as_str()).unwrap_or("");
-            let body = cooked_html_to_text(cooked);
-
-            if body.trim().is_empty() { continue; }
-
-            md.push_str(&format!("---\n**{}** · {}\n\n{}\n\n", display_name, created_short, body));
-        }
-    }
-
-    md
 }
 
 /// Convert a Discourse topic list JSON (latest/category) into markdown.
@@ -1411,6 +1363,7 @@ async fn fetch_zhihu(url: &str, host: &str, config: &Config) -> Result<FetchResu
     }
 
     Ok(FetchResult {
+        pdf: None,
         url: url.to_string(),
         title,
         content,
@@ -1738,6 +1691,7 @@ async fn fetch_youtube_subtitle(
     }
 
     Ok(FetchResult {
+        pdf: None,
         url: url.to_string(),
         title,
         content: srt,
@@ -2021,6 +1975,7 @@ async fn fetch_bilibili_subtitle(url: &str, video: &BiliVideoRef, config: &Confi
     };
 
     Ok(FetchResult {
+        pdf: None,
         url: url.to_string(),
         title: display_title,
         content: srt,
@@ -2081,7 +2036,7 @@ async fn fetch_csdn(url: &str, host: &str, config: &Config) -> Result<FetchResul
 
     let content = post_process_content(&content, host);
 
-    Ok(FetchResult { url: url.to_string(), title, content, content_type, site_name, status_code: 200, via: "csdn-direct".into() })
+    Ok(FetchResult { pdf: None, url: url.to_string(), title, content, content_type, site_name, status_code: 200, via: "csdn-direct".into() })
 }
 
 /// Which network path a request takes.
@@ -2121,12 +2076,10 @@ fn is_challenge_page(html: &str) -> bool {
     const MARKERS: &[&str] = &[
         "just a moment...",
         "enable javascript and cookies to continue",
-        "challenge-platform",
         "cf-chl",
         "cf_chl_",
         "checking your browser before accessing",
         "attention required! | cloudflare",
-        "challenges.cloudflare.com/turnstile",
         "checking if the site connection is secure",
         "verify you are human",
         "请稍候…",
@@ -2142,7 +2095,13 @@ fn is_challenge_page(html: &str) -> bool {
         "请依次点击",
         "访问过于频繁",
     ];
-    MARKERS.iter().any(|m| head.contains(m))
+    if MARKERS.iter().any(|m| head.contains(m)) {
+        return true;
+    }
+    // A passive widget or a background script can coexist with a real article.
+    // Only discount these weak signals when the document itself supplies evidence.
+    (head.contains("challenge-platform") || head.contains("challenges.cloudflare.com/turnstile"))
+        && !document_selection::published_page(html)
 }
 
 /// Why a fetch failed decides how far the ladder climbs.
@@ -2287,8 +2246,7 @@ async fn fetch_impersonated(
         .await
         .map_err(|e| FetchError::Http(format!("curl-impersonate spawn failed: {}", e)))?;
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let Some((body, meta)) = stdout.rsplit_once(IMPERSONATE_MARKER) else {
+    let Some(split) = out.stdout.windows(IMPERSONATE_MARKER.len()).rposition(|w| w==IMPERSONATE_MARKER.as_bytes()) else {
         let err = String::from_utf8_lossy(&out.stderr);
         let err = err.trim().chars().take(200).collect::<String>();
         return Err(if err.is_empty() {
@@ -2298,6 +2256,9 @@ async fn fetch_impersonated(
         });
     };
 
+    let body = &out.stdout[..split];
+    let body = body.strip_suffix(b"\n").unwrap_or(body);
+    let meta = String::from_utf8_lossy(&out.stdout[split+IMPERSONATE_MARKER.len()..]);
     let mut lines = meta.lines().filter(|l| !l.trim().is_empty());
     let status_code: u16 = lines
         .next()
@@ -2318,16 +2279,7 @@ async fn fetch_impersonated(
         });
     }
 
-    let body = body.strip_prefix('\n').unwrap_or(body);
-    finish_response(
-        url,
-        &domain,
-        &site_name,
-        status_code,
-        &content_type,
-        body.as_bytes(),
-        "curl-impersonate",
-    )
+    process_body(url, &domain, &site_name, status_code, &content_type, body.to_vec(), "curl-impersonate", config).await
 }
 
 /// Direct fetch with an egress retry ladder.
@@ -2406,6 +2358,7 @@ async fn fetch_direct(url: &str, config: &Config) -> Result<FetchResult, FetchEr
                     if impersonated { " + browser fingerprint" } else { "" },
                     err
                 );
+                if terminal_error(&err) { return Err(err); }
                 if classify_failure(&err) == FailureClass::AntiBot {
                     anti_bot = true;
                 }
@@ -2434,7 +2387,10 @@ async fn fetch_direct_egress(
 
     let mut request = client.get(url)
         .headers(build_headers(&domain))
-        .timeout(Duration::from_secs(DIRECT_FETCH_TIMEOUT_SECS));
+        .timeout(Duration::from_secs(if pdf_url(url) { 45 } else { DIRECT_FETCH_TIMEOUT_SECS }));
+    if huggingface::hub(&parsed) {
+        if let Some(token) = config.api_key("hf") { request = request.bearer_auth(token); }
+    }
 
     let cookies = config.cookies_for(&domain);
     if !cookies.is_empty() {
@@ -2451,6 +2407,13 @@ async fn fetch_direct_egress(
 
     let status = resp.status();
     let status_code = status.as_u16();
+    if huggingface::hub(&parsed) && matches!(status_code,401|403) {
+        let gated = resp.headers().get("x-error-code").is_some_and(|v|v=="GatedRepo");
+        return Err(huggingface::denied(&parsed, config, status_code, gated).await);
+    }
+    if status_code == 401 || (status_code == 403 && resp.headers().contains_key("www-authenticate")) {
+        return Err(FetchError::HttpStatus(status_code, "Authentication required".into()));
+    }
 
     let content_type = resp.headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -2458,10 +2421,17 @@ async fn fetch_direct_egress(
         .unwrap_or("")
         .to_string();
 
-    let bytes = resp.bytes().await
-        .map_err(|e| FetchError::Http(format!("Failed to read body: {}", e)))?;
+    let mut resp = resp;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await
+        .map_err(|e| FetchError::Http(format!("Failed to read body: {}", e)))? {
+        if bytes.len() + chunk.len() > 128 * 1024 * 1024 {
+            return Err(FetchError::Config("Download exceeds the 128 MiB local limit".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
-    finish_response(url, &domain, &site_name, status_code, &content_type, &bytes, "direct")
+    process_body(url, &domain, &site_name, status_code, &content_type, bytes, "direct", config).await
 }
 
 /// Turn one HTTP response into a `FetchResult`, or into the error that tells
@@ -2476,13 +2446,10 @@ fn finish_response(
     bytes: &[u8],
     via: &str,
 ) -> Result<FetchResult, FetchError> {
-    // PDF (or other binary document) detection: check the Content-Type and
-    // the %PDF magic bytes. Treating PDF bytes as HTML produces garbage,
-    // so signal a PdfDetected error to trigger the Firecrawl fallback
-    // (it parses PDFs into markdown).
-    if is_pdf_response(content_type, bytes) {
+    // A PDF MIME type without a complete PDF body is a download failure.
+    if status_code < 400 && is_pdf_response(content_type, bytes) {
         return Err(FetchError::PdfDetected(
-            "the target returned a PDF document; retrying via PDF-capable reader".to_string(),
+            "missing or incomplete PDF body".to_string(),
         ));
     }
 
@@ -2514,6 +2481,7 @@ fn finish_response(
                 extract_readable_content(&raw, domain)
             };
             return Ok(FetchResult {
+                pdf: None,
                 url: url.to_string(),
                 title,
                 content,
@@ -2535,6 +2503,7 @@ fn finish_response(
     if is_xml_content_type(content_type) || is_plain_text_type(content_type) {
         let raw = decode_html(bytes, content_type);
         return Ok(FetchResult {
+            pdf: None,
             url: url.to_string(),
             title: clean_cdata(&extract_title(&raw)),
             content: raw,
@@ -2547,6 +2516,21 @@ fn finish_response(
 
     let html = decode_html(bytes, content_type);
 
+    // Some front ends return a branded error plus a large application bundle.
+    // Keep a clear missing-page title from being mistaken for a slow JS app.
+    let title = extract_title(&html);
+    if document_selection::missing_title(&title) && page_text_stats(&html).1 < 800 {
+        return Err(FetchError::HttpStatus(404, "Page reports missing content".into()));
+    }
+
+    // The page may carry all the posts as inert JSON, even when the
+    // standalone API failed. Read it before discarding a JS shell.
+    if status_code == 200 {
+        if let Some(topic) = discourse::embedded(url, site_name, &html) {
+            return Ok(topic);
+        }
+    }
+
     // SPA shell detection: if raw HTML looks JS-rendered, skip extraction
     // and fall back to the reader, which can execute JavaScript.
     if via != "local-browser" && detect_spa_shell(&html) {
@@ -2556,17 +2540,29 @@ fn finish_response(
         ));
     }
 
-    let title = extract_title(&html);
-    let content = extract_readable_content(&html, domain);
-
-    // Keep short pages (example.com is ~150 characters): reject only text that
-    // is empty, is the site blurb, or covers a sliver of a large page.
-    judge_extraction(&html, &title, &content)?;
+    // Compare against the document container, not Huawei's much larger navigation.
+    let selected = (domain == "developer.huawei.com" && via == "local-browser")
+        .then(|| huawei::extract(&Html::parse_document(&html))).flatten()
+        .or_else(|| document_selection::short_post(&html, &title));
+    let content = if let Some((body, fragment)) = selected {
+        judge_extraction(&fragment, &title, &body)?;
+        body
+    } else {
+        let body = extract_readable_content(&html, domain);
+        match judge_extraction(&html, &title, &body) {
+            Ok(()) => body,
+            Err(err @ (FetchError::LowQuality(_, _) | FetchError::EmptyContent))
+                if !document_selection::loading(&body) =>
+                document_selection::recover(&html, &title, &body).ok_or(err)?,
+            Err(err) => return Err(err),
+        }
+    };
 
     // Clean nav/sidebar junk from extracted content
     let content = post_process_content(&content, domain);
 
     Ok(FetchResult {
+        pdf: None,
         url: url.to_string(),
         title,
         content,
@@ -2588,6 +2584,16 @@ fn judge_extraction(html: &str, title: &str, content: &str) -> Result<(), FetchE
     }
 
     let chars = text.chars().count();
+    if (chars < 800 && document_selection::missing_title(title))
+        || chars < 400 && text.lines().next().is_some_and(|line| matches!(
+        line.trim_start_matches('#').trim().trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "article not found" | "page not found" | "404 - page not found" | "404 not found"
+    )) {
+        return Err(FetchError::HttpStatus(404, "Page reports missing content".into()));
+    }
+    if document_selection::loading(text) {
+        return Err(FetchError::LowQuality("Page is still loading".into(), text.into()));
+    }
     let (meta, visible) = page_text_stats(html);
 
     // A meta description is a summary of the page, never the page itself.
@@ -2604,7 +2610,9 @@ fn judge_extraction(html: &str, title: &str, content: &str) -> Result<(), FetchE
     // A 190 KB app shell that yields 155 characters of menu is not a document:
     // the page is client-rendered and the reader can do better. This is what
     // keeps a fixed extractor from accepting a Next.js skeleton as content.
-    if html.len() > 60_000 && chars < 800 {
+    if html.len() > 60_000 && chars < 800
+        && !html_blocks::short_article(html, title, text)
+        && !document_selection::short_document(&Html::parse_document(html), title, text) {
         return Err(FetchError::LowQuality(
             format!(
                 "{} characters from a {} KB page — probably a client-rendered shell",
@@ -2728,6 +2736,7 @@ async fn fetch_weixin_article(url: &str, config: &Config) -> Result<FetchResult,
     let content = post_process_content(&content, &domain);
 
     Ok(FetchResult {
+        pdf: None,
         url: final_url,
         title,
         content,
@@ -2958,6 +2967,19 @@ fn extract_weixin_content(html: &str) -> String {
     String::new()
 }
 
+fn remote_allowed(url: &str, config: &Config) -> bool {
+    if let Ok(u) = url::Url::parse(url) {
+        let sensitive = u.query_pairs().any(|(k,_)| matches!(k.to_ascii_lowercase().as_str(),
+            "token" | "access_token" | "signature" | "sig" | "x-amz-signature" | "x-goog-signature"));
+        if sensitive || !u.username().is_empty() || u.password().is_some()
+            || (pdf_url(url) && !config.cookies_for(u.host_str().unwrap_or("")).is_empty())
+            || (huggingface::hub(&u) && config.api_key("hf").is_some()) {
+            return false;
+        }
+    }
+    true
+}
+
 // ─── Reader fallback: Firecrawl scrape ───
 // Local rendering runs first where appropriate. A remote reader remains useful
 // for PDFs and pages blocked by the local network or browser fingerprint.
@@ -2966,6 +2988,9 @@ async fn fetch_via_reader(url: &str, config: &Config) -> Result<FetchResult, Fet
         return Err(FetchError::Blocked(
             "this page needs JS rendering and FIRECRAWL_API_KEY is not set".to_string(),
         ));
+    }
+    if !remote_allowed(url, config) {
+        return Err(FetchError::Config("Private URL excluded from remote fallback".into()));
     }
     fetch_via_firecrawl(url, config).await
 }
@@ -3040,6 +3065,7 @@ async fn fetch_via_firecrawl(url: &str, config: &Config) -> Result<FetchResult, 
     }
 
     Ok(FetchResult {
+        pdf: None,
         url: url.to_string(),
         title,
         content: post_process_content(&markdown, &domain),
@@ -3136,6 +3162,7 @@ async fn fetch_mediawiki(url: &str, config: &Config) -> Option<FetchResult> {
                             page_title.clone()
                         };
                         return Some(FetchResult {
+                            pdf: None,
                             url: url.to_string(),
                             title: name.clone(),
                             content: format!("The wiki page \"{}\" does not exist.", name),
@@ -3148,6 +3175,7 @@ async fn fetch_mediawiki(url: &str, config: &Config) -> Option<FetchResult> {
                     let extract = page["extract"].as_str().unwrap_or("").trim();
                     if extract.len() >= MIN_CONTENT_LEN {
                         return Some(FetchResult {
+                            pdf: None,
                             url: url.to_string(),
                             title: page_title,
                             content: extract.to_string(),
@@ -3178,6 +3206,7 @@ async fn fetch_mediawiki(url: &str, config: &Config) -> Option<FetchResult> {
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         let name = title.replace('_', " ");
         return Some(FetchResult {
+            pdf: None,
             url: url.to_string(),
             title: name.clone(),
             content: format!("The wiki page \"{}\" does not exist.", name),
@@ -3198,6 +3227,7 @@ async fn fetch_mediawiki(url: &str, config: &Config) -> Option<FetchResult> {
         return None;
     }
     Some(FetchResult {
+        pdf: None,
         url: url.to_string(),
         title: title.to_string(),
         content,
@@ -3469,7 +3499,8 @@ fn visible_text_chars(node: &ElementRef) -> usize {
             }
             Node::Element(e) => {
                 let tag = e.name.local.to_lowercase();
-                if tag_in_list(&tag, SKIP_TAGS) {
+                if tag_in_list(&tag, SKIP_TAGS) || tag_in_list(&tag, NON_CONTENT_TAGS)
+                    || html_blocks::sidebar(ElementRef::wrap(*n).unwrap()) || document_selection::hidden(e) {
                     return;
                 }
                 for child in n.children() {
@@ -3496,6 +3527,8 @@ fn extract_readable_content(html: &str, domain: &str) -> String {
 
     // Domain-specific content extraction strategies
     match domain {
+        "huggingface.co" => doc.select(&Selector::parse(".blog-content").unwrap()).next()
+            .map(|e|element_to_markdown(&e)).unwrap_or_else(||extract_general_content(&doc)),
         d if d.contains("zhihu") => extract_zhihu_content(&doc),
         d if d.contains("csdn") => extract_csdn_content(&doc),
         d if d.contains("juejin") => extract_juejin_content(&doc),
@@ -3815,12 +3848,29 @@ fn extract_general_content(doc: &Html) -> String {
         ".article-box",
     ];
 
+    // Cards in a sidebar are often marked up as <article>. If the page has
+    // a primary heading elsewhere, prefer the enclosing document.
+    let heading = Selector::parse("h1").unwrap();
+    let has_heading = doc.select(&heading).any(document_selection::visible);
+    let primary = Selector::parse("main h1, [role=main] h1").unwrap();
+    let heading_in_main = doc.select(&primary).any(|el| !el.ancestors()
+        .filter_map(ElementRef::wrap).any(|a| a.value().name() != "header" && document_selection::excluded(a)));
+    let paragraph = Selector::parse("p").unwrap();
     for selector_str in &content_selectors {
         if let Ok(sel) = Selector::parse(selector_str) {
-            let texts: Vec<String> = doc.select(&sel)
-                .map(|el| element_to_markdown(&el))
-                .filter(|t| !t.trim().is_empty())
-                .collect();
+            let mut texts = Vec::new();
+            for el in doc.select(&sel) {
+                if !document_selection::visible(el)
+                    || el.ancestors().filter_map(ElementRef::wrap).any(|a|sel.matches(&a)) {
+                    continue;
+                }
+                if *selector_str == "article" && heading_in_main
+                    && !el.select(&heading).any(document_selection::visible) {
+                    continue;
+                }
+                let text = element_to_markdown(&el);
+                if !text.trim().is_empty() { texts.push(text); }
+            }
             let joined = texts.join(" ");
             if !texts.is_empty() && joined.trim().len() > 100 {
                 return texts.join("\n\n");
@@ -3855,9 +3905,29 @@ fn extract_general_content(doc: &Html) -> String {
         }
     }
 
+    // A heading and its nearest substantial section can be the only
+    // document landmark in older HTML.
+    if let Some(h1) = doc.select(&heading).find(|h|document_selection::visible(*h)) {
+        for section in h1.ancestors().filter_map(ElementRef::wrap)
+            .filter(|el| matches!(el.value().name(), "div" | "section")).take(6) {
+            if section.select(&paragraph).take(3).count() < 3 { continue; }
+            let body = element_to_markdown(&section);
+            if body.chars().count() >= 700 { return body; }
+        }
+    }
+    // A dashboard may use only h2 headings. A paragraph-only extraction
+    // drops the entire dataset even though the prose passes quality checks.
+    if has_heading || document_selection::has_data_table(doc) {
+        if let Some(body) = doc.select(&Selector::parse("body").unwrap()).next() {
+            let text = element_to_markdown(&body);
+            if text.chars().count() >= 300 { return text; }
+        }
+    }
+
     // Ultra fallback: get all paragraph text
     if let Ok(p_sel) = Selector::parse("p") {
         let texts: Vec<String> = doc.select(&p_sel)
+            .filter(|p| document_selection::visible(*p))
             .map(|el| element_to_markdown(&el))
             .filter(|t| t.trim().len() > 10) // filter out short/navigation text
             .collect();
@@ -3869,6 +3939,7 @@ fn extract_general_content(doc: &Html) -> String {
     // Try headings + paragraphs together
     if let Ok(sel) = Selector::parse("h1, h2, h3, h4, h5, h6, p, li") {
         let texts: Vec<String> = doc.select(&sel)
+            .filter(|el| document_selection::visible(*el))
             .map(|el| element_to_markdown(&el))
             .filter(|t| t.trim().len() > 8)
             .collect();
@@ -3960,8 +4031,7 @@ pub enum FetchError {
     LowQuality(String, String), // (message, partial_content)
     Blocked(String),
     Config(String),
-    /// The response is a PDF (or other binary document) — not HTML.
-    /// Callers should retry via a PDF-capable fallback (e.g. Firecrawl).
+    /// The server indicated a PDF but did not deliver a complete file.
     PdfDetected(String),
 }
 
@@ -4201,7 +4271,7 @@ fn is_inline_nav_line(line: &str) -> bool {
 
 /// Post-process fetched content: domain-specific rules + nav cleanup + link threshold.
 fn post_process_content(text: &str, domain: &str) -> String {
-    let cleaned = clean_markdown_content(text);
+    let cleaned = clean_markdown_content(document_selection::article_once(text));
 
     // ── Domain-specific rules ──
     // On docs sites the sidebar/nav always precedes the first h1.
@@ -4310,7 +4380,7 @@ fn strip_inline_links(text: &str) -> String {
         // ── inline link: [text](url) / [text](url "title") ──
         if let Some(close_idx) = after_bracket.find("](") {
             let link_text = &after_bracket[..close_idx];
-            if is_valid_link_text(link_text) {
+            if is_valid_link_text(link_text) || link_text.is_empty() {
                 let after_paren = &after_bracket[close_idx + 2..];
                 if let Some(end) = find_inline_link_end(after_paren) {
                     if is_image {
@@ -4356,7 +4426,7 @@ fn strip_inline_links(text: &str) -> String {
 
 /// Link text is valid when it is a single-line span without nesting.
 fn is_valid_link_text(t: &str) -> bool {
-    !t.is_empty() && !t.contains('[') && !t.contains('\n') && !t.starts_with('^')
+    !t.is_empty() && !t.contains(['[', ']']) && !t.contains("\n\n") && !t.starts_with('^')
 }
 
 /// Find the byte index of the `)` closing an inline link destination.
@@ -4451,7 +4521,16 @@ fn clean_markdown_content(text: &str) -> String {
     #[derive(PartialEq)]
     enum Kind { NavLink, Heading, Content, Blank, CodeFence }
 
+    let mut fence = 0;
     let kinds: Vec<Kind> = lines.iter().map(|l| {
+        let trimmed = l.trim_start();
+        let ticks = trimmed.bytes().take_while(|&b| b == b'\x60').count();
+        if fence > 0 {
+            if ticks >= fence && trimmed[ticks..].trim().is_empty() { fence = 0; }
+            return Kind::CodeFence;
+        }
+        if ticks >= 3 { fence = ticks; return Kind::CodeFence; }
+        if trimmed.starts_with('|') && trimmed.trim_end().ends_with('|') { return Kind::Content; }
         let t = l.trim();
         if t.is_empty() { return Kind::Blank; }
         if t.starts_with("```") { return Kind::CodeFence; }
@@ -4505,7 +4584,7 @@ fn clean_markdown_content(text: &str) -> String {
     let mut last_was_blank = false;
     for i in 0..total {
         if to_remove[i] { continue; }
-        let is_blank = lines[i].trim().is_empty();
+        let is_blank = kinds[i] != Kind::CodeFence && lines[i].trim().is_empty();
         if is_blank && last_was_blank { continue; }
         result.push_str(lines[i]);
         result.push('\n');

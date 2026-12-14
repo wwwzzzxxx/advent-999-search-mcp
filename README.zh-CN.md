@@ -224,6 +224,7 @@ ENGRAM_MCP_ARGS_JSON='["mcp","--tools=agent"]'
 | `IEEE_API_KEY` | 否 | — | IEEE Xplore 元数据搜索 API 密钥（[developer.ieee.org](https://developer.ieee.org)）——启用 `ieee` 引擎 |
 | `CURL_IMPERSONATE_PATH` | 否 | `%LOCALAPPDATA%\advent-mcp\bin\curl-impersonate.exe` | 可选的 [curl-impersonate](https://github.com/lexiforest/curl-impersonate) v2 二进制（支持 `--impersonate`）。启用"浏览器指纹"这一级：同一条连接、真实 Chrome 的 TLS/JA4 握手。没有它这一级自动跳过 |
 | `CURL_IMPERSONATE_PROFILE` | 否 | `chrome150` | 传给 `--impersonate` 的档位。2026-10 实测 chrome136 及更旧仍会被 Cloudflare 挑战 |
+| `HF_TOKEN` | 否 | — | 仅用于 Hugging Face 的可选授权令牌，需已有仓库访问权 |
 | `ADVENT_LOCAL_BROWSER` | 否 | `1` | 设为 `0` 可关闭 `get_page` 的本地无头浏览器渲染 |
 | `ADVENT_BROWSER_PATH` | 否 | 自动检测 | 本地渲染使用的 Chromium 兼容浏览器路径；已安装的 Chrome、Edge、Chromium 可自动发现 |
 | `ADVENT_PYTHON_PATH` | 否 | Windows 使用内置 Python，其余平台用 `python3` | `get_page` 可选 Python 处理使用的解释器；可指定其他已安装所需库的环境 |
@@ -553,7 +554,10 @@ find 模式（服务端子串搜索，省 token）：设置 `find` 后先正常�
 - **arXiv 论文** → 接受论文号（`2401.12345`、`arXiv:2401.12345` 或 `arxiv.org/abs/...` 链接），返回论文 HTML 内容（优先官方 `arxiv.org/html/` 转换版，老论文自动降级到 ar5iv）
 - **MediaWiki wiki**（`minecraft.wiki`、`zh.minecraft.wiki`、`*.wiki.gg`、Fandom）→ 走 `api.php` 纯文本接口，约 0.5 秒拿到干净正文，既绕开 Cloudflare 验证页，也不用渲染 20 万字符的整页
 - **JS 密集型站点 / 反爬墙** → 先走 HTTP 和现有出口/指纹重试，再尝试本机 Chrome、Edge 或 Chromium 无头渲染，最后才使用已配置的 Firecrawl。本地浏览器使用临时配置及已有的按域 Cookie；因缓存不保留原始标志，导入的 Cookie 均设为 HttpOnly。带认证信息的代理 URL 会跳过本地渲染。浏览器是否安装、登录状态和反爬策略仍会影响结果。
-- **PDF** → 继续交给支持 PDF 的 Firecrawl；不会把本地浏览器的 PDF 查看器当成文档正文。
+- **PDF** → 本地保存原件（系统临时目录，返回 MCP 主机的 `localPath`），通过 PATH 上的 Poppler `pdftotext` 提取 UTF-8 文本，按页添加 Markdown 标题。无 OCR，复杂表格、公式和多栏排版可能失真。缺少程序、提取超过 25 秒（文件达到 8 MiB 时为 45 秒）或输出超过 16 MiB、没有文本层时返回 `textExtracted: false` 和原件路径，不因转换失败调用 Firecrawl。后续保存 PDF 时清理超过 24 小时的临时原件。普通 HTTP 下载上限 128 MiB。公开 PDF 下载失败才考虑远程兜底。
+- **Markdown 与华为开发者** → 优先尝试 HTML 头声明的同源 Markdown 链接。华为动态文档等待正文容器加载，产品页优先提取 CMS 正文。
+- **Hugging Face** → 模型、数据集和 Spaces 优先读取 Hub 元数据与 README。支持文件预览、目录（API 第一页）和官方博客源码。访问受限时返回权限提示，元数据不代表已读取原文件。
+- **Discourse 主题帖** → 页面内嵌的主题编号与请求匹配时，读取标题、前 20 条中的可见帖子、图片和代码。显式请求 `.json` 地址时保留原始响应。
 - **普通站点** → 直接 HTTP + HTML 转 Markdown
 
 ### 抓取日志

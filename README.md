@@ -228,6 +228,7 @@ Edit `opencode.json`:
 | `IEEE_API_KEY` | No | — | IEEE Xplore Metadata Search API key ([developer.ieee.org](https://developer.ieee.org)) — enables the `ieee` engine |
 | `CURL_IMPERSONATE_PATH` | No | `%LOCALAPPDATA%\advent-mcp\bin\curl-impersonate.exe` | Optional [curl-impersonate](https://github.com/lexiforest/curl-impersonate) build (v2, `--impersonate` support). Enables the browser-fingerprint rung: same connection, a real Chrome TLS/JA4 handshake. Without it that rung is silently skipped |
 | `CURL_IMPERSONATE_PROFILE` | No | `chrome150` | Profile passed to `--impersonate`. Older profiles (chrome136 and below) were still challenged by Cloudflare in 2026-10 |
+| `HF_TOKEN` | No | — | Optional Hugging Face token for repositories you can access |
 | `ADVENT_LOCAL_BROWSER` | No | `1` | Set to `0` to disable local headless-browser rendering in `get_page` |
 | `ADVENT_BROWSER_PATH` | No | auto-detect | Path to a Chromium-compatible browser used for local rendering; Chrome, Edge and Chromium are detected automatically when installed |
 | `ADVENT_PYTHON_PATH` | No | embedded Python on Windows; `python3` elsewhere | Interpreter for optional `get_page` Python processing. Set this to use another environment and its installed libraries |
@@ -590,7 +591,10 @@ Smart fetching strategy:
 - **arXiv papers** → accepts a paper ID (`2401.12345`, `arXiv:2401.12345`, or an `arxiv.org/abs/...` URL) and returns the paper's HTML content (official `arxiv.org/html/` conversion, falling back to ar5iv for older papers)
 - **MediaWiki wikis** (`minecraft.wiki`, `zh.minecraft.wiki`, `*.wiki.gg`, Fandom) → `api.php` extracts: clean plain text in ~0.5s, instead of a Cloudflare challenge page or a 200k-character render
 - **JS-heavy sites / anti-bot walls** → direct HTTP and the egress/fingerprint retries first, then a locally installed Chrome, Edge or Chromium in headless mode, and finally Firecrawl if configured. The browser uses a disposable profile and the existing domain-scoped cookies; imported cookies are HttpOnly because their original flags are unknown. An authenticated proxy URL skips local rendering. Browser availability, login and anti-bot policies still affect results.
-- **PDFs** → Firecrawl remains the PDF-capable fallback; a local browser DOM is not treated as the document text.
+- **PDFs** → The MCP host saves the original in its temp directory and returns `localPath`. Install Poppler's `pdftotext` on PATH for UTF-8 text with Markdown page headings. No OCR or layout reconstruction. Missing converter, empty text, timeout (25 s, 45 s for files of at least 8 MiB), or output over 16 MiB returns `textExtracted: false` and the file path without a remote retry. Subsequent saves clean up originals older than 24 hours. Normal HTTP downloads are limited to 128 MiB. Only failed public PDF downloads qualify for remote fallback.
+- **Markdown and Huawei Developer** → Try same-origin Markdown alternatives advertised in the HTML head. For dynamic Huawei documents wait for the document body and prefer the CMS content on product pages.
+- **Hugging Face** → Prefer Hub metadata and README for model, dataset and Space pages. Handle file previews, directory listings (first API page) and official blog sources. Access errors distinguish repository metadata from the requested file.
+- **Discourse topics** → When the page contains a matching preloaded topic, extract its title and visible posts from the first 20 entries, including images and code. Explicit `.json` requests keep the raw response.
 - **Normal sites** → direct HTTP with HTML-to-Markdown
 
 ### Fetch log

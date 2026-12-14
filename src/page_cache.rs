@@ -113,6 +113,7 @@ pub fn identity(config: &Config) -> Option<Identity> {
         hash.update((value.len() as u64).to_be_bytes());
         hash.update(value.as_bytes());
     }
+    if let Some(key) = config.api_key("hf") { hash.update(key.as_bytes()); }
     hash.update([u8::from(config.use_proxy)]);
     if let Some(proxy) = &config.proxy_url {
         hash.update(proxy.as_bytes());
@@ -130,6 +131,7 @@ pub fn get(url: &str, identity: Identity) -> Option<FetchResult> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(url, identity, Instant::now())
+        .filter(|p| p.pdf.as_ref().is_none_or(|doc| doc.path.is_file()))
 }
 
 pub fn insert(url: &str, identity: Identity, page: FetchResult) {
@@ -163,6 +165,7 @@ mod tests {
 
     fn page(text: &str) -> FetchResult {
         FetchResult {
+            pdf: None,
             url: "https://example.com".into(),
             title: "Title".into(),
             content: text.into(),
