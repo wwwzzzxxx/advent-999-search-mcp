@@ -187,55 +187,175 @@ async fn write_response_locked(resp: &Value, lock: &std::sync::Arc<tokio::sync::
     write_response(resp);
 }
 
-/// Label shown for an engine in the `web` tool description.
+/// What an engine is good for, rendered only when that engine is actually
+/// loaded. Tags describe strengths, or cautions (slow / sparse / low-recall /
+/// often-blocked / avoid). `default` is added at render time from the
+/// configured default engine, never hard-coded here.
 ///
-/// `AA` is the Artificial Analysis Search Index (data 2026-10-19, higher is
-/// better); engines AA does not benchmark are marked `unscored`. The use-case
-/// hints combine the AA sub-scores, provider docs, and live probes of every
-/// engine on 2026-10-30 (Chinese news, Rust docs, OOM troubleshooting, papers).
-fn engine_label(name: &str) -> String {
-    let label = match name {
-        "exa" => "Exa (AA 80; default: general/factual + semantic discovery, honours dates/domains)",
-        "perplexity" => "Perplexity (AA 80; news + multi-hop, needs key)",
-        "octen" => "Octen (AA 77; cheap highlights, fast, occasional off-topic)",
-        "parallel" => "Parallel (AA 73 fast / 75 advanced; technical docs + multi-hop research, needs key)",
-        "brave" => "Brave (AA 75 LLM context / 65 web; independent index, needs key)",
-        "firecrawl" => "Firecrawl (AA 73; long pages and full-text scrape/markdown, needs key)",
-        "serper" => "Serper (unscored; real Google SERP, best for keyword/news/exact entity lookup, needs key)",
-        "apify" => "Apify (unscored; real Google SERP via hosted actor, $5/month free keeps refilling, slow 10-60s, needs key)",
-        "deepseek" => "DeepSeek (AA 69; factual Q&A, needs key)",
-        "bing" => "Bing (unscored; poor relevance, Chinese queries return homepages — avoid)",
-        "duckduckgo" => "DuckDuckGo (unscored; free, forums/community; often anti-bot blocked)",
-        "sogou" => "Sogou(搜狗) (unscored; Chinese news; needs fresh SNUID, IP rate-limited)",
-        "weixin" => "Weixin(微信公众号) (unscored; WeChat articles for Chinese news)",
-        "csdn" => "CSDN (unscored; Chinese dev blogs and troubleshooting)",
-        "juejin" => "Juejin(掘金) (unscored; Chinese dev posts, relevance noisy)",
-        "startpage" => "Startpage (unscored; Google results via proxy, usually Anubis-blocked)",
-        "dblp" => "DBLP(计算机文献) (unscored; CS papers)",
-        "cnki" => "CNKI(知网) (unscored; Chinese papers)",
-        "ieee" => "IEEE Xplore (unscored; IEEE papers)",
-        "semantic_scholar" => "Semantic Scholar (unscored; CS papers)",
-        "x" => "X/Twitter (unscored; posts from X)",
-        _ => return name.chars().next().map(|c| c.to_uppercase().to_string() + &name[1..]).unwrap_or_default(),
+/// The hints combine provider docs, the 2026-10-30 live probes, the local
+/// search log (2026-10-30..12-15) and the 2026-12-15 tag probes. A tag must
+/// not claim an engine is loaded; availability comes from `engine_map` only.
+struct EngineProfile {
+    tags: &'static [&'static str],
+    best_for: &'static str,
+}
+
+fn engine_profile(name: &str) -> Option<EngineProfile> {
+    let profile = match name {
+        "exa" => EngineProfile {
+            tags: &["general"],
+            best_for: "General and factual questions, semantic discovery, official docs; honours dates/domains.",
+        },
+        "serper" => EngineProfile {
+            tags: &["keyword", "news"],
+            best_for: "Google keyword results for exact terms, news, entities, and Chinese local pages.",
+        },
+        "octen" => EngineProfile {
+            tags: &["fast"],
+            best_for: "Quick, low-cost breadth; occasional off-topic or low-quality pages.",
+        },
+        "parallel" => EngineProfile {
+            tags: &["deep"],
+            best_for: "Technical docs and multi-hop research; long extracted answers, may repeat a source.",
+        },
+        "firecrawl" => EngineProfile {
+            tags: &["fulltext", "slow"],
+            best_for: "Search results with longer markdown page excerpts; use when snippets need actual page content.",
+        },
+        "csdn" => EngineProfile {
+            tags: &["cn-dev"],
+            best_for: "Chinese developer blogs and troubleshooting; weak on general or English queries.",
+        },
+        "weixin" => EngineProfile {
+            tags: &["wechat", "sparse"],
+            best_for: "WeChat official-account articles for Chinese topics; often returns 0 results, use only when public accounts are specifically wanted.",
+        },
+        "x" => EngineProfile {
+            tags: &["x", "slow"],
+            best_for: "X/Twitter posts for news and rumors; often returns 0, best with specific English keywords.",
+        },
+        "dblp" => EngineProfile {
+            tags: &["papers", "exact-terms"],
+            best_for: "CS venues, authors and papers with DOI metadata; use short, specific English terms; long phrases, quotes and Chinese often return 0.",
+        },
+        "ieee" => EngineProfile {
+            tags: &["papers"],
+            best_for: "IEEE Xplore article metadata; English topic terms; IEEE coverage only.",
+        },
+        "cnki" => EngineProfile {
+            tags: &["papers-zh", "low-recall"],
+            best_for: "Chinese academic papers; current recall is poor/unverified (probes returned 0), do not rely on it as a primary engine.",
+        },
+        "apify" => EngineProfile {
+            tags: &["slow", "fallback"],
+            best_for: "Google results via hosted actor; very slow (30-80s per call); fallback only when serper is unavailable.",
+        },
+        "sogou" => EngineProfile {
+            tags: &["cn-news", "rate-limited"],
+            best_for: "Chinese news/web results; frequently blocked by a verification page (IP rate-limited).",
+        },
+        "duckduckgo" => EngineProfile {
+            tags: &["forums", "often-blocked"],
+            best_for: "Forums and community opinions; frequently blocked by anti-bot pages.",
+        },
+        "bing" => EngineProfile {
+            tags: &["avoid"],
+            best_for: "Poor relevance, Chinese queries often return homepages; avoid when other engines are available.",
+        },
+        "juejin" => EngineProfile {
+            tags: &["cn-dev", "noisy"],
+            best_for: "Chinese developer posts; older tutorials and noisy relevance.",
+        },
+        "startpage" => EngineProfile {
+            tags: &["avoid", "often-blocked"],
+            best_for: "Google results via proxy; usually blocked by Anubis; prefer serper.",
+        },
+        "deepseek" => EngineProfile {
+            tags: &["qa"],
+            best_for: "LLM-backed factual Q&A; requires a key; not a general web index.",
+        },
+        "semantic_scholar" => EngineProfile {
+            tags: &["papers"],
+            best_for: "CS papers and citations.",
+        },
+        _ => return None,
     };
-    label.to_string()
+    Some(profile)
+}
+
+/// Render the catalog embedded in the `web` tool description. Only names in
+/// `engine_names` (the live engine map, already filtered by credentials and
+/// `ALLOWED_SEARCH_ENGINES`) are emitted.
+fn render_engine_catalog(engine_names: &[String], default_engine: &str) -> String {
+    engine_names
+        .iter()
+        .map(|name| match engine_profile(name) {
+            Some(profile) => {
+                let mut tags: Vec<&str> = Vec::new();
+                if name == default_engine {
+                    tags.push("default");
+                }
+                tags.extend(profile.tags.iter().copied());
+                if tags.is_empty() {
+                    format!("- {}: loaded; no specific guidance available.", name)
+                } else {
+                    format!("- {} [{}]: {}", name, tags.join(", "), profile.best_for)
+                }
+            }
+            None => format!("- {}: loaded; no specific guidance available.", name),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_web_description(engine_names: &[String], default_engine: &str) -> String {
+    let engine_catalog = render_engine_catalog(engine_names, default_engine);
+    let topic_hint = if engine_names.iter().any(|e| e == "exa") {
+        " Only exa honours topic natively."
+    } else {
+        ""
+    };
+    format!(
+        r#"Search the web. The engines available in this session are listed below; `engines` accepts exactly these names (the same list as its schema enum):
+{engine_catalog}
+Tags after an engine name describe its strengths or cautions; `default` marks the configured default engine. Pick only engines that fit the task instead of enabling all of them. `limit` is shared evenly across the requested engines: if limit is smaller than the engine count the tail engines get no slot (the response lists them in `warnings`), so pass limit >= 3x engines when you want broad coverage. Never point get_page at a search results page: use it on result URLs or arXiv IDs/URLs for full text. WeChat article links returned by search can also be passed directly to get_page. searchMode: auto uses the configured mode; request/playwright force one. For several topics pass `queries` (up to 10) in ONE call instead of several web calls: the server fans out each query across engines concurrently under one per-engine throttle, which saves round-trips and, on clients that run tool calls one at a time, is faster. Each topic's results come back separately; a bad topic does not lose the others. For the `topic` field use `news | general`.{topic_hint}"#,
+        engine_catalog = engine_catalog,
+        topic_hint = topic_hint,
+    )
+}
+
+fn render_freshness_description(freshness_native: &[String]) -> String {
+    if freshness_native.is_empty() {
+        "day | week | month | year, or YYYY-MM-DD..YYYY-MM-DD. No loaded engine applies this natively; see filters.freshnessByEngine for each engine's tier.".to_string()
+    } else {
+        format!(
+            "day | week | month | year, or YYYY-MM-DD..YYYY-MM-DD. Native for {}; see filters.freshnessByEngine for the rest.",
+            freshness_native.join("/")
+        )
+    }
 }
 
 fn list_tools(config: &Config) -> Vec<Value> {
     // All engines that are actually available right now (free ones + any
-    // enabled by env credentials). Keeps the tools/list schema honest.
+    // enabled by env credentials, then ALLOWED_SEARCH_ENGINES). The schema
+    // enum and the tagged catalog in the description both come from this one
+    // list, so an engine that is not loaded is never advertised.
     let engine_map = create_engine_map(config);
     let mut engine_names: Vec<String> = engine_map.iter().map(|e| e.name().to_string()).collect();
     engine_names.sort();
+    let mut freshness_native: Vec<String> = engine_map
+        .iter()
+        .filter(|e| e.freshness_tier() == FreshnessTier::Applied)
+        .map(|e| e.name().to_string())
+        .collect();
+    freshness_native.sort();
 
-    // If ALLOWED_SEARCH_ENGINES restricts the list, respect that for the description
-    let engines_desc = if config.allowed_search_engines.is_empty() {
-        engine_names.iter().map(|e| engine_label(e)).collect::<Vec<_>>().join(", ")
+    let web_description = render_web_description(&engine_names, &config.default_search_engine);
+    let freshness_description = render_freshness_description(&freshness_native);
+    let topic_description = if engine_names.iter().any(|e| e == "exa") {
+        "news | general. Only exa honours it natively."
     } else {
-        config.allowed_search_engines.iter()
-            .map(|e| engine_label(e))
-            .collect::<Vec<_>>()
-            .join(", ")
+        "news | general."
     };
 
     let allowed = engine_names;
@@ -245,12 +365,19 @@ fn list_tools(config: &Config) -> Vec<Value> {
         "enum": allowed
     });
 
+    let mut engines_property = serde_json::json!({
+        "type": "array",
+        "items": engine_schema.clone(),
+        "description": "Search engines to use"
+    });
+    // Advertise a default only when that engine is actually loaded.
+    if allowed.contains(&config.default_search_engine) {
+        engines_property["default"] = serde_json::json!([config.default_search_engine]);
+    }
+
     let search_tool = serde_json::json!({
         "name": "web",
-        "description": format!(
-            "Search the web using these engines (AA = Artificial Analysis Search Index, data 2026-10-19, 0-100 higher is better; `unscored` = AA does not benchmark it): {}. Pick engines by task: default exa; Google keyword/news/exact entity lookup serper (fast) or apify (monthly free quota, slow); Chinese breaking news add sogou/weixin; Chinese dev troubleshooting add csdn; papers dblp/cnki/ieee; forums and community opinions duckduckgo; leaks/rumors/denials add x (+weixin for Chinese); long pages firecrawl; multi-hop research parallel. `limit` is shared evenly across the requested engines: if limit is smaller than the engine count the tail engines get no slot (the response lists them in `warnings`), so pass limit >= 3x engines when you want broad coverage. Never point get_page at a search results page. Academic search tips: use dblp for CS papers, cnki for Chinese papers, ieee for IEEE Xplore; then pass any arXiv ID / URL or paper links from results to get_page to read the full text. WeChat article results (weixin.sogou.com/link?url=...) can also be passed directly to get_page. searchMode: auto uses the configured mode; request/playwright force one. For several topics pass `queries` (up to 10) in ONE call instead of several web calls: the server fans out (query x engine) concurrently under one per-engine throttle, which saves round-trips and, on clients that run tool calls one at a time, is simply faster. Each topic's results come back separately; a bad topic does not lose the others.",
-            engines_desc
-        ),
+        "description": web_description,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -270,12 +397,7 @@ fn list_tools(config: &Config) -> Vec<Value> {
                     "description": "Max results per query (1-50)",
                     "default": 10
                 },
-                "engines": {
-                    "type": "array",
-                    "items": engine_schema.clone(),
-                    "description": "Search engines to use",
-                    "default": [config.default_search_engine]
-                },
+                "engines": engines_property,
                 "searchMode": {
                     "type": "string",
                     "enum": ["request", "auto", "playwright"],
@@ -283,12 +405,12 @@ fn list_tools(config: &Config) -> Vec<Value> {
                 },
                 "freshness": {
                     "type": "string",
-                    "description": "day | week | month | year, or YYYY-MM-DD..YYYY-MM-DD. Native for exa/sogou/csdn/ieee/serper/apify; see filters.freshnessByEngine for the rest."
+                    "description": freshness_description
                 },
                 "topic": {
                     "type": "string",
                     "enum": ["news", "general"],
-                    "description": "news | general. Only exa honours it natively."
+                    "description": topic_description
                 },
                 "includeDomains": {
                     "type": "array",
@@ -2232,4 +2354,115 @@ async fn fetch_one(url: &str, args: &Value, config: &Config, budget: &FetchBudge
         response["hint"] = serde_json::json!("Python produced no output. Retry with different code or omit python; a cacheable page is kept for three minutes.");
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn catalog_names(catalog: &str) -> Vec<&str> {
+        catalog
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .filter_map(|rest| rest.split(|c: char| c.is_whitespace() || c == ':').next())
+            .collect()
+    }
+
+    fn mentions_word(haystack: &str, needle: &str) -> bool {
+        haystack.match_indices(needle).any(|(i, _)| {
+            let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            let before = haystack[..i].chars().next_back();
+            let after = haystack[i + needle.len()..].chars().next();
+            !before.map(is_word).unwrap_or(false) && !after.map(is_word).unwrap_or(false)
+        })
+    }
+
+    const NOT_LOADED_IN_TEST: &[&str] = &[
+        "apify", "sogou", "duckduckgo", "octen", "parallel", "firecrawl", "weixin", "x",
+        "csdn", "dblp", "cnki", "ieee", "bing", "juejin", "startpage", "deepseek",
+        "semantic_scholar",
+    ];
+
+    #[test]
+    fn catalog_lists_only_loaded_engines_with_tags() {
+        let loaded = names(&["exa", "serper"]);
+        let catalog = render_engine_catalog(&loaded, "exa");
+        assert_eq!(catalog_names(&catalog), vec!["exa", "serper"]);
+        assert!(catalog.contains("- exa [default, general]: General and factual"));
+        assert!(catalog.contains("- serper [keyword, news]: Google keyword"));
+        for absent in NOT_LOADED_IN_TEST {
+            assert!(
+                !catalog_names(&catalog).contains(absent),
+                "{absent} leaked into engine catalog:\n{catalog}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_tag_only_when_default_is_loaded() {
+        let loaded = names(&["exa", "serper"]);
+        let no_default = render_engine_catalog(&loaded, "bing");
+        assert!(!no_default.contains("default"));
+        assert!(no_default.contains("- exa [general]:"));
+
+        let serper_default = render_engine_catalog(&loaded, "serper");
+        assert!(serper_default.contains("- serper [default, keyword, news]:"));
+        assert!(serper_default.contains("- exa [general]:"));
+    }
+
+    #[test]
+    fn unknown_loaded_engine_gets_no_invented_tags() {
+        assert_eq!(
+            render_engine_catalog(&names(&["mystery"]), "exa"),
+            "- mystery: loaded; no specific guidance available."
+        );
+    }
+
+    #[test]
+    fn web_description_matches_whitelist_and_omits_unloaded_engines() {
+        let loaded = names(&["exa", "serper"]);
+        let desc = render_web_description(&loaded, "exa");
+        assert!(desc.contains("- exa [default, general]:"));
+        assert!(desc.contains("- serper [keyword, news]:"));
+        assert!(desc.contains("Only exa honours topic natively."));
+        for absent in NOT_LOADED_IN_TEST {
+            assert!(
+                !mentions_word(&desc, absent),
+                "{absent} leaked into web description:\n{desc}"
+            );
+        }
+
+        let only_csdn = render_web_description(&names(&["csdn"]), "bing");
+        assert!(only_csdn.contains("- csdn [cn-dev]:"));
+        assert!(!only_csdn.contains("- csdn [default"));
+        assert!(!mentions_word(&only_csdn, "exa"));
+        assert!(!only_csdn.contains("Only exa"));
+    }
+
+    #[test]
+    fn freshness_description_lists_only_loaded_native_engines() {
+        let desc = render_freshness_description(&names(&["exa", "serper"]));
+        assert!(desc.contains("Native for exa/serper;"));
+        assert!(!desc.contains("apify"));
+        assert!(!desc.contains("csdn"));
+        assert!(render_freshness_description(&names(&[]))
+            .contains("No loaded engine applies this natively"));
+    }
+
+    #[test]
+    fn known_profiles_have_tags_and_guidance() {
+        for name in [
+            "exa", "serper", "octen", "parallel", "firecrawl", "csdn", "weixin", "x", "dblp",
+            "ieee", "cnki", "apify", "sogou", "duckduckgo", "bing", "juejin", "startpage",
+            "deepseek", "semantic_scholar",
+        ] {
+            let profile = engine_profile(name).unwrap_or_else(|| panic!("missing profile: {name}"));
+            assert!(!profile.tags.is_empty(), "{name} has no tags");
+            assert!(!profile.best_for.is_empty(), "{name} has no guidance");
+        }
+    }
 }
